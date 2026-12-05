@@ -27,6 +27,7 @@ test: all
 	./test/test_engine
 	python3 test/test_protocol.py
 	python3 test/test_lobby_sync.py
+	python3 test/test_p0_regression.py
 
 clean:
 	rm -f server/server server/server.exe client/client_cli/client_cli client/client_cli/client_cli.exe test/test_engine test/test_engine.exe *.o

@@ -10,6 +10,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
+#ifndef _WIN32
+    #include <errno.h>
+#endif
 
 static ClientSession g_sessions[MAX_CLIENTS];
 static const char *WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -17,6 +21,184 @@ static const char *WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 static void broadcast_idle_list(void);
 static void send_idle_list_to_session(ClientSession *sess);
 static void escape_json_str(const char *src, char *out, size_t out_size);
+static void handle_client_disconnect(ClientSession *sess);
+
+/* ------------------------------------------------------------------ */
+/* Low-level socket helpers                                           */
+/* ------------------------------------------------------------------ */
+
+static bool socket_would_block(void) {
+#ifdef _WIN32
+    int err = WSAGetLastError();
+    return (err == WSAEWOULDBLOCK || err == WSAEINPROGRESS || err == WSAEINTR);
+#else
+    return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR);
+#endif
+}
+
+static bool socket_interrupted(void) {
+#ifdef _WIN32
+    return (WSAGetLastError() == WSAEINTR);
+#else
+    return (errno == EINTR);
+#endif
+}
+
+/* Write every byte of buf to fd. Returns 0 on success, -1 on error.
+   On a non-blocking socket, EWOULDBLOCK is reported as -1 so the caller
+   can decide to retry later instead of silently dropping the payload. */
+static int send_all(socket_t fd, const void *buf, size_t len) {
+    const char *p = (const char *)buf;
+    size_t total = 0;
+    while (total < len) {
+        int n = send(fd, p + total, (int)(len - total), 0);
+        if (n > 0) {
+            total += (size_t)n;
+            continue;
+        }
+        if (n < 0 && socket_interrupted()) continue;
+        return -1;
+    }
+    return 0;
+}
+
+bool net_send_raw(socket_t fd, const void *data, size_t len) {
+    return (send_all(fd, data, len) == 0);
+}
+
+bool net_send_ws_text(socket_t fd, const char *text) {
+    if (!text) return false;
+    size_t payload_len = strlen(text);
+    char header[10];
+    size_t header_len = 0;
+
+    header[0] = (char)0x81; /* FIN + Text frame */
+    if (payload_len <= 125) {
+        header[1] = (char)payload_len;
+        header_len = 2;
+    } else if (payload_len <= 65535) {
+        header[1] = (char)126;
+        header[2] = (char)((payload_len >> 8) & 0xFF);
+        header[3] = (char)(payload_len & 0xFF);
+        header_len = 4;
+    } else {
+        header[1] = (char)127;
+        for (int i = 7; i >= 0; i--) {
+            header[2 + (7 - i)] = (char)((payload_len >> (i * 8)) & 0xFF);
+        }
+        header_len = 10;
+    }
+
+    if (send_all(fd, header, header_len) != 0) return false;
+    return (send_all(fd, text, payload_len) == 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* Per-session output queue                                            */
+/*                                                                     */
+/* The sockets are non-blocking, so a slow peer can make send() fail  */
+/* with EWOULDBLOCK. Previously that silently discarded the message   */
+/* (e.g. MOVE_BROADCAST or LOG_FILE), leaving the two clients out of   */
+/* sync. Now every outgoing payload is queued in tx_buf and flushed    */
+/* whenever the socket becomes writable.                               */
+/* ------------------------------------------------------------------ */
+
+/* Append raw bytes to the session output queue.
+   Returns false if the peer is too slow and the queue overflowed. */
+static bool session_queue(ClientSession *sess, const void *data, size_t len) {
+    if (!sess || !sess->active || !data || len == 0) return false;
+
+    /* Compact the already-written prefix to reclaim space */
+    if (sess->tx_sent > 0) {
+        memmove(sess->tx_buf, sess->tx_buf + sess->tx_sent, sess->tx_len - sess->tx_sent);
+        sess->tx_len -= sess->tx_sent;
+        sess->tx_sent = 0;
+    }
+
+    if (sess->tx_len + len > OUTPUT_BUFFER_SIZE) {
+        fprintf(stderr, "[ERROR] Output queue overflow for fd %d (%s) - dropping client\n",
+                (int)sess->fd, sess->username[0] ? sess->username : "anonymous");
+        /* The peer cannot keep up: drop the session instead of silently
+           discarding messages (which would desynchronise the two clients). */
+        handle_client_disconnect(sess);
+        return false;
+    }
+
+    memcpy(sess->tx_buf + sess->tx_len, data, len);
+    sess->tx_len += len;
+    return true;
+}
+
+/* Push as much of the queue to the socket as the kernel accepts. */
+static void flush_session_tx(ClientSession *sess) {
+    if (!sess || !sess->active) return;
+
+    while (sess->tx_sent < sess->tx_len) {
+        size_t remaining = sess->tx_len - sess->tx_sent;
+        int n = send(sess->fd, sess->tx_buf + sess->tx_sent, (int)remaining, 0);
+        if (n > 0) {
+            sess->tx_sent += (size_t)n;
+            continue;
+        }
+        if (n < 0 && socket_interrupted()) continue;
+        if (n < 0 && socket_would_block()) return; /* retry on next writable event */
+
+        /* Fatal socket error: drop the session */
+        handle_client_disconnect(sess);
+        return;
+    }
+
+    sess->tx_sent = 0;
+    sess->tx_len = 0;
+}
+
+/* Queue a JSON message for a session and try to flush it immediately. */
+static bool send_to_session(ClientSession *sess, const char *json_msg) {
+    if (!sess || !sess->active || !json_msg) return false;
+    size_t len = strlen(json_msg);
+
+    if (sess->conn_type == CONN_WEBSOCKET_OPEN) {
+        char header[10];
+        size_t header_len = 0;
+        size_t payload_len = len;
+
+        header[0] = (char)0x81; /* FIN + Text frame */
+        if (payload_len <= 125) {
+            header[1] = (char)payload_len;
+            header_len = 2;
+        } else if (payload_len <= 65535) {
+            header[1] = (char)126;
+            header[2] = (char)((payload_len >> 8) & 0xFF);
+            header[3] = (char)(payload_len & 0xFF);
+            header_len = 4;
+        } else {
+            header[1] = (char)127;
+            for (int i = 7; i >= 0; i--) {
+                header[2 + (7 - i)] = (char)((payload_len >> (i * 8)) & 0xFF);
+            }
+            header_len = 10;
+        }
+
+        if (!session_queue(sess, header, header_len)) return false;
+        if (!session_queue(sess, json_msg, len)) return false;
+    } else {
+        if (!session_queue(sess, json_msg, len)) return false;
+        if (!session_queue(sess, "\n", 1)) return false;
+    }
+
+    flush_session_tx(sess);
+    return true;
+}
+
+void net_mark_session_broken(socket_t fd, const char *reason) {
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        if (g_sessions[i].active && g_sessions[i].fd == fd) {
+            fprintf(stderr, "[WARN] Session broken (fd %d): %s\n", (int)fd, reason ? reason : "unknown");
+            handle_client_disconnect(&g_sessions[i]);
+            return;
+        }
+    }
+}
 
 bool net_init(void) {
 #ifdef _WIN32
@@ -73,58 +255,6 @@ socket_t net_create_server(int port) {
     return fd;
 }
 
-static int send_all(socket_t fd, const void *buf, size_t len) {
-    const char *p = (const char *)buf;
-    size_t total = 0;
-    while (total < len) {
-        int n = send(fd, p + total, (int)(len - total), 0);
-        if (n <= 0) return -1;
-        total += (size_t)n;
-    }
-    return 0;
-}
-
-bool net_send_raw(socket_t fd, const void *data, size_t len) {
-    return (send_all(fd, data, len) == 0);
-}
-
-bool net_send_ws_text(socket_t fd, const char *text) {
-    if (!text) return false;
-    size_t payload_len = strlen(text);
-    char header[10];
-    size_t header_len = 0;
-
-    header[0] = (char)0x81; /* FIN + Text frame */
-    if (payload_len <= 125) {
-        header[1] = (char)payload_len;
-        header_len = 2;
-    } else if (payload_len <= 65535) {
-        header[1] = (char)126;
-        header[2] = (char)((payload_len >> 8) & 0xFF);
-        header[3] = (char)(payload_len & 0xFF);
-        header_len = 4;
-    } else {
-        header[1] = (char)127;
-        for (int i = 7; i >= 0; i--) {
-            header[2 + (7 - i)] = (char)((payload_len >> (i * 8)) & 0xFF);
-        }
-        header_len = 10;
-    }
-
-    if (send_all(fd, header, header_len) != 0) return false;
-    return (send_all(fd, text, payload_len) == 0);
-}
-
-static void send_to_session(ClientSession *sess, const char *json_msg) {
-    if (!sess || !sess->active) return;
-    if (sess->conn_type == CONN_WEBSOCKET_OPEN) {
-        net_send_ws_text(sess->fd, json_msg);
-    } else {
-        net_send_raw(sess->fd, json_msg, strlen(json_msg));
-        net_send_raw(sess->fd, "\n", 1);
-    }
-}
-
 static ClientSession* find_session_by_username(const char *username) {
     if (!username) return NULL;
     for (int i = 0; i < MAX_CLIENTS; i++) {
@@ -154,6 +284,57 @@ typedef struct {
     int can_challenge;
     char status_text[64];
 } LobbyEntry;
+
+/* ------------------------------------------------------------------ */
+/* Safe JSON buffer builder                                            */
+/*                                                                     */
+/* snprintf() returns the number of bytes it WOULD have written, so  */
+/* accumulating it can push the offset past the end of the buffer and */
+/* turn "buf_size - offset" into a huge size_t -> heap overflow.      */
+/* This helper tracks the real write position and never overruns.     */
+/* ------------------------------------------------------------------ */
+typedef struct {
+    char *buf;
+    size_t cap;
+    size_t len;   /* bytes actually written */
+    bool overflow;
+} JsonBuf;
+
+static void jb_init(JsonBuf *jb, char *buf, size_t cap) {
+    jb->buf = buf;
+    jb->cap = cap;
+    jb->len = 0;
+    jb->overflow = false;
+    if (cap > 0) buf[0] = '\0';
+}
+
+/* Append a formatted fragment. Returns false if the buffer is full. */
+static bool jb_append(JsonBuf *jb, const char *fmt, ...) {
+    if (!jb || jb->overflow) return false;
+    if (jb->len >= jb->cap) { jb->overflow = true; return false; }
+
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(jb->buf + jb->len, jb->cap - jb->len, fmt, ap);
+    va_end(ap);
+
+    if (n < 0) { jb->overflow = true; return false; }
+    if ((size_t)n >= jb->cap - jb->len) {
+        /* Truncated: keep the (already null-terminated) partial text and stop */
+        jb->len = jb->cap - 1;
+        jb->overflow = true;
+        return false;
+    }
+    jb->len += (size_t)n;
+    return true;
+}
+
+/* Close a JSON array/object: append the closing bracket and terminate. */
+static void jb_finish(JsonBuf *jb, const char *closer) {
+    if (!jb || jb->overflow) return;
+    jb_append(jb, "%s", closer);
+    if (jb->len < jb->cap) jb->buf[jb->len] = '\0';
+}
 
 static int compare_lobby_entries(const void *a, const void *b) {
     const LobbyEntry *ea = (const LobbyEntry *)a;
@@ -217,16 +398,26 @@ static void send_idle_list_to_session(ClientSession *sess) {
     char *buf = (char *)malloc(buf_size);
     if (!buf) return;
 
-    int offset = snprintf(buf, buf_size, "{\"action\":\"IDLE_LIST\",\"players\":[");
+    JsonBuf jb;
+    jb_init(&jb, buf, buf_size);
+
+    jb_append(&jb, "{\"action\":\"IDLE_LIST\",\"players\":[");
     for (int i = 0; i < count; i++) {
-        offset += snprintf(buf + offset, buf_size - offset,
-            "%s{\"user\":\"%s\",\"score\":%d,\"rank\":%d,\"tier\":%d,\"online\":%d,\"can_challenge\":%d,\"status_text\":\"%s\"}",
-            (i > 0) ? "," : "",
-            entries[i].user, entries[i].score, entries[i].rank,
-            entries[i].tier, entries[i].online, entries[i].can_challenge, entries[i].status_text);
-        if ((size_t)offset >= buf_size - 128) break;
+        if (!jb_append(&jb,
+                "%s{\"user\":\"%s\",\"score\":%d,\"rank\":%d,\"tier\":%d,\"online\":%d,\"can_challenge\":%d,\"status_text\":\"%s\"}",
+                (i > 0) ? "," : "",
+                entries[i].user, entries[i].score, entries[i].rank,
+                entries[i].tier, entries[i].online, entries[i].can_challenge, entries[i].status_text)) {
+            break; /* buffer full - stop before overflowing */
+        }
     }
-    snprintf(buf + offset, buf_size - offset, "]}");
+    jb_finish(&jb, "]}");
+
+    if (jb.overflow) {
+        fprintf(stderr, "[WARN] IDLE_LIST truncated for %s (%d players)\n",
+                sess->username, count);
+    }
+
     send_to_session(sess, buf);
     free(buf);
 }
@@ -262,19 +453,23 @@ static void handle_client_disconnect(ClientSession *sess) {
             socket_t opp_fd = is_white ? (socket_t)room->black_fd : (socket_t)room->white_fd;
             ClientSession *opp_sess = find_session_by_fd(opp_fd);
             if (opp_sess && opp_sess->active) {
+                /* The remaining player always wins the match */
+                const char *winner = is_white ? room->black_user : room->white_user;
+                int winner_delta = SCORE_WIN;
+
                 char go_msg[256];
                 snprintf(go_msg, sizeof(go_msg),
-                    "{\"action\":\"GAME_OVER\",\"winner\":\"%s\",\"reason\":\"%s\",\"score_delta\":3}",
-                    is_white ? room->black_user : room->white_user, room->result_reason);
+                    "{\"action\":\"GAME_OVER\",\"winner\":\"%s\",\"reason\":\"%s\",\"score_delta\":%d}",
+                    winner, room->result_reason, winner_delta);
                 send_to_session(opp_sess, go_msg);
 
-            char log_escaped[BUFFER_SIZE * 2];
-            escape_json_str(log_buf, log_escaped, sizeof(log_escaped));
-            char log_msg[BUFFER_SIZE * 2 + 128];
-            snprintf(log_msg, sizeof(log_msg),
-                "{\"action\":\"LOG_FILE\",\"filename\":\"%s\",\"content\":\"%s\"}",
-                log_file, log_escaped);
-            send_to_session(opp_sess, log_msg);
+                char log_escaped[BUFFER_SIZE * 4];
+                escape_json_str(log_buf, log_escaped, sizeof(log_escaped));
+                char log_msg[BUFFER_SIZE * 4 + 128];
+                snprintf(log_msg, sizeof(log_msg),
+                    "{\"action\":\"LOG_FILE\",\"filename\":\"%s\",\"content\":\"%s\"}",
+                    log_file, log_escaped);
+                send_to_session(opp_sess, log_msg);
 
                 opp_sess->state = USER_STATE_IDLE;
                 opp_sess->room_id = 0;
@@ -288,6 +483,11 @@ static void handle_client_disconnect(ClientSession *sess) {
     sess->logged_in = false;
     sess->state = USER_STATE_DISCONNECTED;
     sess->rx_len = 0;
+    sess->tx_len = 0;
+    sess->tx_sent = 0;
+    sess->username[0] = '\0';
+    sess->room_id = 0;
+    sess->challenged_by[0] = '\0';
 
     broadcast_idle_list();
 }
@@ -378,14 +578,18 @@ static void process_app_message(ClientSession *sess, const char *msg) {
         Account *acc = NULL;
         char resp[256];
         if (account_login(user, pass, &acc, err, sizeof(err))) {
+            /* Kick any previous session of the same account.
+               Use handle_client_disconnect() so that:
+                 - an ongoing match is properly closed (opponent gets GAME_OVER)
+                 - the GameRoom releases the old fd, avoiding fd-reuse bugs
+               The KICKED notice is queued BEFORE the socket is closed so the
+               client can show the message. */
             for (int i = 0; i < MAX_CLIENTS; i++) {
                 if (&g_sessions[i] != sess && g_sessions[i].active && g_sessions[i].logged_in &&
                     strcmp(g_sessions[i].username, user) == 0) {
                     send_to_session(&g_sessions[i], "{\"action\":\"KICKED\",\"reason\":\"Account signed in from another device or session.\"}");
-                    CLOSE_SOCK(g_sessions[i].fd);
-                    g_sessions[i].active = false;
-                    g_sessions[i].logged_in = false;
-                    g_sessions[i].state = USER_STATE_DISCONNECTED;
+                    flush_session_tx(&g_sessions[i]);
+                    handle_client_disconnect(&g_sessions[i]);
                 }
             }
 
@@ -414,6 +618,10 @@ static void process_app_message(ClientSession *sess, const char *msg) {
     }
     else if (strcmp(action, "IDLE_LIST_REQ") == 0) {
         send_idle_list_to_session(sess);
+    }
+    else if (strcmp(action, "PING") == 0) {
+        /* Raw TCP heartbeat: the client is alive */
+        send_to_session(sess, "{\"action\":\"PONG\"}");
     }
     else if (strcmp(action, "CHALLENGE_REQ") == 0) {
         if (!sess->logged_in || sess->state != USER_STATE_IDLE) return;
@@ -525,12 +733,15 @@ static void process_app_message(ClientSession *sess, const char *msg) {
         uint8_t dests[64];
         int n = chess_get_legal_moves(&room->board, sq, dests, 64);
 
-        char resp[256];
-        int offset = snprintf(resp, sizeof(resp), "{\"action\":\"VALID_MOVES\",\"from\":%d,\"dests\":[", sq);
+        char resp[512];
+        JsonBuf jb;
+        jb_init(&jb, resp, sizeof(resp));
+
+        jb_append(&jb, "{\"action\":\"VALID_MOVES\",\"from\":%d,\"dests\":[", sq);
         for (int i = 0; i < n; i++) {
-            offset += snprintf(resp + offset, sizeof(resp) - offset, "%s%d", (i > 0) ? "," : "", dests[i]);
+            if (!jb_append(&jb, "%s%d", (i > 0) ? "," : "", dests[i])) break;
         }
-        snprintf(resp + offset, sizeof(resp) - offset, "]}");
+        jb_finish(&jb, "]}");
         send_to_session(sess, resp);
     }
     else if (strcmp(action, "MOVE_REQ") == 0) {
@@ -604,8 +815,11 @@ static void process_app_message(ClientSession *sess, const char *msg) {
         char reason[64] = "";
         GameResult status = chess_evaluate_status(&room->board, &is_check, reason, sizeof(reason));
 
-        char bcast[1536];
-        int boff = snprintf(bcast, sizeof(bcast),
+        char bcast[2048];
+        JsonBuf jb;
+        jb_init(&jb, bcast, sizeof(bcast));
+
+        jb_append(&jb,
             "{\"action\":\"MOVE_BROADCAST\",\"from\":%d,\"to\":%d,\"promo\":%d,\"turn\":\"%s\",\"check\":%s,"
             "\"w_time\":%d,\"b_time\":%d,\"w_caps\":[",
             m.from, m.to, m.promo,
@@ -613,17 +827,17 @@ static void process_app_message(ClientSession *sess, const char *msg) {
             is_check ? "true" : "false",
             room->white_time_left, room->black_time_left);
         for (int i = 0; i < room->white_captured_count; i++) {
-            boff += snprintf(bcast + boff, sizeof(bcast) - boff, "%s%d", (i > 0) ? "," : "", room->white_captured[i]);
+            jb_append(&jb, "%s%d", (i > 0) ? "," : "", room->white_captured[i]);
         }
-        boff += snprintf(bcast + boff, sizeof(bcast) - boff, "],\"b_caps\":[");
+        jb_append(&jb, "],\"b_caps\":[");
         for (int i = 0; i < room->black_captured_count; i++) {
-            boff += snprintf(bcast + boff, sizeof(bcast) - boff, "%s%d", (i > 0) ? "," : "", room->black_captured[i]);
+            jb_append(&jb, "%s%d", (i > 0) ? "," : "", room->black_captured[i]);
         }
-        boff += snprintf(bcast + boff, sizeof(bcast) - boff, "],\"board\":[");
+        jb_append(&jb, "],\"board\":[");
         for (int i = 0; i < 64; i++) {
-            boff += snprintf(bcast + boff, sizeof(bcast) - boff, "%s%d", (i > 0) ? "," : "", room->board.squares[i]);
+            jb_append(&jb, "%s%d", (i > 0) ? "," : "", room->board.squares[i]);
         }
-        snprintf(bcast + boff, sizeof(bcast) - boff, "]}");
+        jb_finish(&jb, "]}");
 
         ClientSession *w_sess = find_session_by_fd((socket_t)room->white_fd);
         ClientSession *b_sess = find_session_by_fd((socket_t)room->black_fd);
@@ -812,6 +1026,39 @@ static void parse_ws_frames(ClientSession *sess) {
             return;
         }
 
+        if (opcode == 0x09) { /* WS Ping -> reply with Pong (same payload) */
+            uint8_t pong[2 + 4 + 125];
+            size_t pong_len = 0;
+            pong[pong_len++] = (uint8_t)0x8A; /* FIN + Pong */
+            size_t pl = payload_len;
+            if (pl <= 125) {
+                pong[pong_len++] = (uint8_t)pl;
+            } else if (pl <= 65535) {
+                pong[pong_len++] = 126;
+                pong[pong_len++] = (uint8_t)((pl >> 8) & 0xFF);
+                pong[pong_len++] = (uint8_t)(pl & 0xFF);
+            } else {
+                pong[pong_len++] = 127;
+                for (int k = 7; k >= 0; k--) {
+                    pong[pong_len++] = (uint8_t)((pl >> (k * 8)) & 0xFF);
+                }
+            }
+            for (size_t k = 0; k < pl && pong_len < sizeof(pong); k++) {
+                pong[pong_len++] = data[offset + k] ^ (masked ? mask[k % 4] : 0);
+            }
+            session_queue(sess, pong, pong_len);
+            flush_session_tx(sess);
+            memmove(sess->rx_buf, sess->rx_buf + total_frame, sess->rx_len - total_frame);
+            sess->rx_len -= total_frame;
+            continue;
+        }
+
+        if (opcode == 0x0A) { /* WS Pong -> the peer is alive */
+            memmove(sess->rx_buf, sess->rx_buf + total_frame, sess->rx_len - total_frame);
+            sess->rx_len -= total_frame;
+            continue;
+        }
+
         if (opcode == 0x01) { /* Text Frame */
             char *payload = (char *)malloc(payload_len + 1);
             if (payload) {
@@ -826,6 +1073,62 @@ static void parse_ws_frames(ClientSession *sess) {
 
         memmove(sess->rx_buf, sess->rx_buf + total_frame, sess->rx_len - total_frame);
         sess->rx_len -= total_frame;
+    }
+}
+
+/* ------------------------------------------------------------------ */
+/* Heartbeat                                                           */
+/*                                                                     */
+/* Without a heartbeat a client that silently disappears (wifi off,  */
+/* phone sleep, cable unplugged) keeps its TCP socket alive forever:  */
+/* recv() returns EWOULDBLOCK and select() never reports activity.     */
+/* Such a "ghost" session still shows up as online in the lobby and    */
+/* blocks its account forever.                                          */
+/*                                                                     */
+/* The server pings every HEARTBEAT_INTERVAL seconds. A session that   */
+/* has not sent anything for HEARTBEAT_TIMEOUT seconds is dropped.     */
+/* ------------------------------------------------------------------ */
+static void send_ws_ping(ClientSession *sess) {
+    if (!sess || !sess->active) return;
+
+    if (sess->conn_type == CONN_WEBSOCKET_OPEN) {
+        /* WebSocket control frame: FIN + Ping, empty payload */
+        uint8_t ping[2] = { 0x89, 0x00 };
+        if (session_queue(sess, ping, sizeof(ping))) {
+            flush_session_tx(sess);
+        }
+    } else {
+        /* Raw TCP mode: application-level PING line */
+        const char *ping_msg = "{\"action\":\"PING\"}\n";
+        if (session_queue(sess, ping_msg, strlen(ping_msg))) {
+            flush_session_tx(sess);
+        }
+    }
+    sess->last_ping_time = time(NULL);
+}
+
+static void check_heartbeats(void) {
+    time_t now = time(NULL);
+
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        ClientSession *sess = &g_sessions[i];
+        if (!sess->active) continue;
+
+        /* Drop sessions that went silent for too long.
+           Only authenticated sessions are checked: a user who is still typing
+           his username on the login screen must not be disconnected. */
+        if (sess->logged_in && sess->last_recv_time > 0 &&
+            (now - sess->last_recv_time) > HEARTBEAT_TIMEOUT) {
+            fprintf(stderr, "[WARN] Heartbeat timeout for %s (fd %d) - closing\n",
+                    sess->username[0] ? sess->username : "anonymous", (int)sess->fd);
+            handle_client_disconnect(sess);
+            continue;
+        }
+
+        /* Send a periodic ping */
+        if ((now - sess->last_ping_time) >= HEARTBEAT_INTERVAL) {
+            send_ws_ping(sess);
+        }
     }
 }
 
@@ -893,7 +1196,7 @@ static void check_room_timeouts(void) {
 
 void net_run_loop(socket_t server_fd) {
     memset(g_sessions, 0, sizeof(g_sessions));
-    printf("[*] Server listening on port %d with select() I/O multiplexing...\n", DEFAULT_PORT);
+    printf("[*] Server ready with select() I/O multiplexing...\n");
 
     while (1) {
         static time_t last_timeout_check = 0;
@@ -901,23 +1204,39 @@ void net_run_loop(socket_t server_fd) {
         if (now_sec != last_timeout_check) {
             last_timeout_check = now_sec;
             check_room_timeouts();
+            check_heartbeats();
         }
 
         fd_set read_fds;
+        fd_set write_fds;
         FD_ZERO(&read_fds);
+        FD_ZERO(&write_fds);
         FD_SET(server_fd, &read_fds);
         socket_t max_fd = server_fd;
 
         for (int i = 0; i < MAX_CLIENTS; i++) {
             if (g_sessions[i].active) {
                 FD_SET(g_sessions[i].fd, &read_fds);
-                if (g_sessions[i].fd > max_fd) max_fd = g_sessions[i].fd;
+                /* Watch the socket for writability only when data is pending */
+                if (g_sessions[i].tx_len > g_sessions[i].tx_sent) {
+                    FD_SET(g_sessions[i].fd, &write_fds);
+                }
+                if (g_sessions[i].fd > max_fd) {
+                    max_fd = g_sessions[i].fd;
+                }
             }
         }
 
         struct timeval tv = {0, 100000}; /* 100ms timeout */
-        int activity = select((int)(max_fd + 1), &read_fds, NULL, NULL, &tv);
+        int activity = select((int)(max_fd + 1), &read_fds, &write_fds, NULL, &tv);
         if (activity < 0) break;
+
+        /* Flush pending output for sessions that became writable */
+        for (int i = 0; i < MAX_CLIENTS; i++) {
+            if (g_sessions[i].active && FD_ISSET(g_sessions[i].fd, &write_fds)) {
+                flush_session_tx(&g_sessions[i]);
+            }
+        }
 
         /* Check new connections */
         if (FD_ISSET(server_fd, &read_fds)) {
@@ -936,6 +1255,10 @@ void net_run_loop(socket_t server_fd) {
                         g_sessions[i].logged_in = false;
                         g_sessions[i].state = USER_STATE_DISCONNECTED;
                         g_sessions[i].room_id = 0;
+                        g_sessions[i].tx_len = 0;
+                        g_sessions[i].tx_sent = 0;
+                        g_sessions[i].last_recv_time = time(NULL);
+                        g_sessions[i].last_ping_time = time(NULL);
                         inet_ntop(AF_INET, &client_addr.sin_addr, g_sessions[i].ip, sizeof(g_sessions[i].ip));
                         g_sessions[i].port = ntohs(client_addr.sin_port);
                         printf("[+] New client connected from %s:%d\n", g_sessions[i].ip, g_sessions[i].port);
@@ -955,16 +1278,25 @@ void net_run_loop(socket_t server_fd) {
                 ClientSession *sess = &g_sessions[i];
                 int space = (int)(sizeof(sess->rx_buf) - sess->rx_len - 1);
                 if (space <= 0) {
+                    fprintf(stderr, "[WARN] rx buffer full for fd %d - dropping client\n", (int)sess->fd);
                     handle_client_disconnect(sess);
                     continue;
                 }
                 int bytes = recv(sess->fd, sess->rx_buf + sess->rx_len, space, 0);
-                if (bytes <= 0) {
+                if (bytes == 0) {
+                    /* Peer performed an orderly shutdown */
+                    handle_client_disconnect(sess);
+                    continue;
+                }
+                if (bytes < 0) {
+                    if (socket_interrupted()) continue;
+                    if (socket_would_block()) continue;  /* spurious wakeup, retry later */
                     handle_client_disconnect(sess);
                     continue;
                 }
                 sess->rx_len += (size_t)bytes;
                 sess->rx_buf[sess->rx_len] = '\0';
+                sess->last_recv_time = time(NULL);
 
                 if (sess->conn_type == CONN_WEBSOCKET_HANDSHAKING) {
                     if (sess->rx_buf[0] == '{') {

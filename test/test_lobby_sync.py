@@ -5,46 +5,74 @@ import time
 import subprocess
 import os
 import sys
+import shutil
+import tempfile
+import threading
 
 PORT = 8890
-SERVER_BIN = os.path.join(os.path.dirname(__file__), "..", "server", "server.exe" if os.name == "nt" else "server")
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+SERVER_BIN = os.path.join(ROOT, "server", "server.exe" if os.name == "nt" else "server")
+SEED_ACCOUNTS = os.path.join(ROOT, "server", "accounts.txt")
 
 class TcpClient:
+    """Test client with a background reader thread (see test_protocol.py)."""
+
     def __init__(self, host, port):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.connect((host, port))
         self.sock.setblocking(False)
         self.buffer = ""
+        self.pending = []
+        self._lock = threading.Lock()
+        self._alive = True
+        threading.Thread(target=self._reader_loop, daemon=True).start()
+
+    def _reader_loop(self):
+        while self._alive:
+            try:
+                chunk = self.sock.recv(8192)
+                if not chunk:
+                    break
+                with self._lock:
+                    self.buffer += chunk.decode("utf-8", errors="ignore")
+                    while "\n" in self.buffer:
+                        line, self.buffer = self.buffer.split("\n", 1)
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            data = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if data.get("action") == "PING":
+                            self.send({"action": "PONG"})
+                        self.pending.append(data)
+            except (BlockingIOError, socket.error):
+                time.sleep(0.02)
+                continue
+            except Exception:
+                break
 
     def send(self, data):
         msg = json.dumps(data) + "\n"
-        self.sock.sendall(msg.encode("utf-8"))
+        try:
+            self.sock.sendall(msg.encode("utf-8"))
+        except Exception:
+            pass
 
     def recv_action(self, expected_action, timeout=3.0, predicate=None):
         start = time.time()
         while time.time() - start < timeout:
-            if "\n" in self.buffer:
-                line, self.buffer = self.buffer.split("\n", 1)
-                line = line.strip()
-                if line:
-                    try:
-                        data = json.loads(line)
-                        if data.get("action") == expected_action:
-                            if predicate is None or predicate(data):
-                                return data
-                    except json.JSONDecodeError:
-                        pass
-            try:
-                chunk = self.sock.recv(2048)
-                if chunk:
-                    self.buffer += chunk.decode("utf-8", errors="ignore")
-                else:
-                    break
-            except (BlockingIOError, socket.error):
-                time.sleep(0.05)
+            with self._lock:
+                for i, data in enumerate(self.pending):
+                    if data.get("action") == expected_action and \
+                            (predicate is None or predicate(data)):
+                        return self.pending.pop(i)
+            time.sleep(0.02)
         return None
 
     def close(self):
+        self._alive = False
         try:
             self.sock.close()
         except:
@@ -56,13 +84,17 @@ def run_tests():
     print("==================================================")
 
     # 1. Compile server if needed
-    src_dir = os.path.join(os.path.dirname(__file__), "..", "server")
-    cmd = 'make -C ' + os.path.join(os.path.dirname(__file__), "..") if os.name != "nt" else 'gcc -O2 -Wall -Iinclude src/*.c -o server.exe -lws2_32'
+    src_dir = os.path.join(ROOT, "server")
+    cmd = 'make -C ' + ROOT if os.name != "nt" else 'gcc -O2 -Wall -Iinclude src/*.c -o server.exe -lws2_32'
     subprocess.run(cmd, shell=True, cwd=src_dir if os.name == "nt" else None)
 
-    # 2. Spawn server on port 8890
-    server_cmd = [SERVER_BIN, str(PORT)]
-    server_proc = subprocess.Popen(server_cmd, cwd=src_dir, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # 2. Spawn server on port 8890 inside an isolated working directory so the
+    #    repository accounts.txt is never modified by the test run.
+    workdir = tempfile.mkdtemp(prefix="netchess_lobby_")
+    shutil.copy(SERVER_BIN, os.path.join(workdir, os.path.basename(SERVER_BIN)))
+    shutil.copy(SEED_ACCOUNTS, os.path.join(workdir, "accounts.txt"))
+    server_cmd = [os.path.join(workdir, os.path.basename(SERVER_BIN)), str(PORT)]
+    server_proc = subprocess.Popen(server_cmd, cwd=workdir, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     time.sleep(0.6)
 
     try:
@@ -149,6 +181,7 @@ def run_tests():
             server_proc.wait(timeout=2)
         except:
             server_proc.kill()
+        shutil.rmtree(workdir, ignore_errors=True)
 
 if __name__ == "__main__":
     run_tests()

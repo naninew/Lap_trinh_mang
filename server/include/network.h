@@ -2,6 +2,7 @@
 #define NETWORK_H
 
 #include <stdbool.h>
+#include <time.h>
 #include "protocol.h"
 
 #ifdef _WIN32
@@ -41,7 +42,19 @@ typedef struct {
     int room_id;
     char challenged_by[MAX_USERNAME_LEN];
     int challenge_time_mode;
+
+    /* Pending output (non-blocking send queue) */
+    char tx_buf[OUTPUT_BUFFER_SIZE];
+    size_t tx_len;      /* bytes currently buffered */
+    size_t tx_sent;     /* bytes already written to the socket */
+
+    /* Heartbeat bookkeeping */
+    time_t last_recv_time;   /* last time we received anything from this peer */
+    time_t last_ping_time;   /* last time we sent a heartbeat */
 } ClientSession;
+
+/* Report a fatal session error (e.g. output buffer overflow) to the owner */
+void net_mark_session_broken(socket_t fd, const char *reason);
 
 bool net_init(void);
 void net_cleanup(void);

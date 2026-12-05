@@ -28,6 +28,11 @@
 *.so.*
 *.dylib
 
+# Compiled binaries (no extension - Linux/WSL build output)
+/server/server
+/client/client_cli/client_cli
+/test/test_engine
+
 # Executables
 *.exe
 *.out

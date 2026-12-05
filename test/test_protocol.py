@@ -5,46 +5,83 @@ import time
 import subprocess
 import os
 import sys
+import shutil
+import tempfile
+import threading
 
 PORT = 8889
-SERVER_BIN = os.path.join(os.path.dirname(__file__), "..", "server", "server.exe" if os.name == "nt" else "server")
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+SERVER_BIN = os.path.join(ROOT, "server", "server.exe" if os.name == "nt" else "server")
+SEED_ACCOUNTS = os.path.join(ROOT, "server", "accounts.txt")
 
 class TcpClient:
+    """Test client with a background reader thread.
+
+    The reader thread continuously drains the socket (like a real browser
+    client does), so the server never blocks on a full send buffer and the
+    heartbeat is answered even while the test is not reading.
+    """
+
     def __init__(self, host, port):
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.sock.connect((host, port))
         self.sock.setblocking(False)
         self.buffer = ""
+        self.pending = []          # messages received but not consumed yet
+        self._lock = threading.Lock()
+        self._alive = True
+        self._reader = threading.Thread(target=self._reader_loop, daemon=True)
+        self._reader.start()
+
+    def _reader_loop(self):
+        """Continuously read from the socket into self.pending."""
+        while self._alive:
+            try:
+                chunk = self.sock.recv(8192)
+                if not chunk:
+                    break
+                with self._lock:
+                    self.buffer += chunk.decode("utf-8", errors="ignore")
+                    while "\n" in self.buffer:
+                        line, self.buffer = self.buffer.split("\n", 1)
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            data = json.loads(line)
+                        except json.JSONDecodeError:
+                            continue
+                        if os.environ.get("NETCHESS_DEBUG"):
+                            print(f"    [dbg] recv {data.get('action')}")
+                        # Answer the server heartbeat immediately
+                        if data.get("action") == "PING":
+                            self.send({"action": "PONG"})
+                        self.pending.append(data)
+            except (BlockingIOError, socket.error):
+                time.sleep(0.02)
+                continue
+            except Exception:
+                break
 
     def send(self, data):
         msg = json.dumps(data) + "\n"
-        self.sock.sendall(msg.encode("utf-8"))
+        try:
+            self.sock.sendall(msg.encode("utf-8"))
+        except Exception:
+            pass
 
     def recv_action(self, expected_action, timeout=3.0):
         start = time.time()
         while time.time() - start < timeout:
-            # Check if we already have a complete line
-            if "\n" in self.buffer:
-                line, self.buffer = self.buffer.split("\n", 1)
-                line = line.strip()
-                if line:
-                    try:
-                        data = json.loads(line)
-                        if data.get("action") == expected_action:
-                            return data
-                    except json.JSONDecodeError:
-                        pass
-            try:
-                chunk = self.sock.recv(2048)
-                if chunk:
-                    self.buffer += chunk.decode("utf-8", errors="ignore")
-                else:
-                    break
-            except (BlockingIOError, socket.error):
-                time.sleep(0.05)
+            with self._lock:
+                for i, m in enumerate(self.pending):
+                    if m.get("action") == expected_action:
+                        return self.pending.pop(i)
+            time.sleep(0.02)
         return None
 
     def close(self):
+        self._alive = False
         try:
             self.sock.close()
         except:
@@ -68,10 +105,14 @@ def run_tests():
             print("[FAIL] Could not compile server binary.")
             sys.exit(1)
 
-    # 2. Launch server process
-    server_dir = os.path.join(os.path.dirname(__file__), "..", "server")
+    # 2. Launch server process inside an isolated working directory so the
+    #    repository accounts.txt is never modified by the test run.
+    workdir = tempfile.mkdtemp(prefix="netchess_proto_")
+    shutil.copy(SERVER_BIN, os.path.join(workdir, os.path.basename(SERVER_BIN)))
+    shutil.copy(SEED_ACCOUNTS, os.path.join(workdir, "accounts.txt"))
     print(f"[*] Starting server on port {PORT}...")
-    server_proc = subprocess.Popen([SERVER_BIN, str(PORT)], cwd=server_dir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    server_proc = subprocess.Popen([os.path.join(workdir, os.path.basename(SERVER_BIN)), str(PORT)],
+                                   cwd=workdir, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(1.0)
 
     clientA = None
@@ -219,6 +260,7 @@ def run_tests():
         if clientC: clientC.close()
         server_proc.terminate()
         server_proc.wait()
+        shutil.rmtree(workdir, ignore_errors=True)
 
 if __name__ == "__main__":
     run_tests()
