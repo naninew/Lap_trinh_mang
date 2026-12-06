@@ -147,6 +147,37 @@ body {
 .alert-box.error { background: #fee; color: #900; border: 1px solid #fcc; }
 .alert-box.success { background: #efe; color: #090; border: 1px solid #cfc; }
 
+/* Floating toast notifications (non-blocking, unlike alert()) */
+.toast-container {
+    position: fixed;
+    top: 18px;
+    right: 18px;
+    z-index: 9999;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    max-width: 360px;
+    pointer-events: none;
+}
+
+.toast {
+    padding: 12px 16px;
+    border-radius: 8px;
+    font-size: 0.9rem;
+    line-height: 1.35;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+    opacity: 0;
+    transform: translateX(20px);
+    transition: opacity 0.25s ease, transform 0.25s ease;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.toast.show { opacity: 1; transform: translateX(0); }
+.toast.error { background: #fee; color: #900; border: 1px solid #fcc; }
+.toast.success { background: #efe; color: #090; border: 1px solid #cfc; }
+.toast.info { background: #eef; color: #036; border: 1px solid #cce; }
+
 /* Lobby Profile Bar */
 .user-profile-bar {
     display: flex;

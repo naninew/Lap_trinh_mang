@@ -60,3 +60,10 @@ dkms.conf
 *.dwo
 
 *.log
+
+# Atomic save temporary files (accounts.txt.tmp)
+*.tmp
+
+# Python bytecode
+__pycache__/
+*.py[cod]

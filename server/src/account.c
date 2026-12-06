@@ -34,9 +34,20 @@ void account_recalculate_ranks(void) {
     }
 }
 
+/* Write the accounts file atomically.
+   The file is first written to a temporary file ("accounts.txt.tmp") and
+   only then renamed over the real one. Opening the target directly with
+   "w" truncates it immediately: if the server crashes (or the machine
+   loses power) while the file is being written, every account is lost
+   forever. rename() is atomic on both POSIX and Windows, so the target
+   file is always either the old version or the complete new one. */
 static bool save_accounts_to_file(void) {
-    FILE *fp = fopen(g_account_filename, "w");
+    char tmp_filename[MAX_FILENAME_LEN + 8];
+    snprintf(tmp_filename, sizeof(tmp_filename), "%s.tmp", g_account_filename);
+
+    FILE *fp = fopen(tmp_filename, "w");
     if (!fp) return false;
+
     fprintf(fp, "# Username Password Score Wins Draws Losses\n");
     for (int i = 0; i < g_account_count; i++) {
         fprintf(fp, "%s %s %d %d %d %d\n",
@@ -47,7 +58,27 @@ static bool save_accounts_to_file(void) {
                 g_accounts[i].draws,
                 g_accounts[i].losses);
     }
+
+    /* Flush to disk before the rename so a power loss cannot leave an
+       empty file behind. */
+    if (fflush(fp) != 0) {
+        fclose(fp);
+        remove(tmp_filename);
+        return false;
+    }
     fclose(fp);
+
+#ifdef _WIN32
+    /* rename() fails on Windows if the target already exists. */
+    remove(g_account_filename);
+#endif
+
+    if (rename(tmp_filename, g_account_filename) != 0) {
+        /* The rename failed: keep the original file intact and clean up. */
+        remove(tmp_filename);
+        return false;
+    }
+
     return true;
 }
 
@@ -103,9 +134,56 @@ Account* account_find(const char *username) {
     return NULL;
 }
 
+/* Validate a username before it is stored.
+   The accounts file is whitespace-separated ("user pass score w d l"),
+   so a username containing spaces or control characters would corrupt
+   the file and break the next server start. Restrict to a safe set. */
+static bool is_valid_username(const char *username) {
+    if (!username) return false;
+    size_t len = strlen(username);
+    if (len == 0 || len >= MAX_USERNAME_LEN) return false;
+
+    for (size_t i = 0; i < len; i++) {
+        char c = username[i];
+        bool ok = (c >= 'a' && c <= 'z') ||
+                  (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') ||
+                  c == '_' || c == '-' || c == '.';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+/* Validate a password. Spaces are allowed (the file stores it as the
+   second whitespace-separated token, so a space would break the format:
+   the password must not contain whitespace at all). */
+static bool is_valid_password(const char *password) {
+    if (!password) return false;
+    size_t len = strlen(password);
+    if (len == 0 || len >= MAX_PASSWORD_LEN) return false;
+
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)password[i];
+        if (c <= ' ' || c == 0x7F) return false;  /* space, tab, control chars */
+    }
+    return true;
+}
+
 bool account_register(const char *username, const char *password, char *err_msg, size_t err_size) {
     if (!username || strlen(username) == 0 || !password || strlen(password) == 0) {
         if (err_msg) snprintf(err_msg, err_size, "Username and password cannot be empty");
+        return false;
+    }
+    if (!is_valid_username(username)) {
+        if (err_msg) snprintf(err_msg, err_size,
+            "Invalid username: use only letters, digits, '_', '-' or '.' (max %d chars)",
+            MAX_USERNAME_LEN - 1);
+        return false;
+    }
+    if (!is_valid_password(password)) {
+        if (err_msg) snprintf(err_msg, err_size,
+            "Invalid password: whitespace is not allowed (max %d chars)",
+            MAX_PASSWORD_LEN - 1);
         return false;
     }
     if (account_find(username) != NULL) {
@@ -161,6 +239,11 @@ void account_update_score(const char *username, int score_delta, int result_type
 int account_get_rank(const char *username) {
     Account *acc = account_find(username);
     return acc ? acc->rank : -1;
+}
+
+int account_get_score(const char *username) {
+    Account *acc = account_find(username);
+    return acc ? acc->score : -1;
 }
 
 bool account_can_challenge(const char *challenger, const char *target, int *diff_out) {

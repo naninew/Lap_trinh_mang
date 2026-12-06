@@ -383,14 +383,72 @@ GameResult chess_evaluate_status(const ChessBoard *board, bool *is_check, char *
         }
     }
 
-    /* Insufficient material */
-    int w_pieces = 0, b_pieces = 0;
+    /* Insufficient material / dead position (FIDE Article 5.2.2):
+       The game is drawn when NEITHER side can deliver checkmate by any
+       legal sequence of moves. The classic dead positions are:
+         - K vs K
+         - K + one minor piece (B/N) vs a bare K
+         - K+B vs K+B with both bishops on the SAME colour of squares
+       Everything else (pawns, rooks, queens, two knights, bishops on
+       opposite colours, ...) still allows a possible mate, so the game
+       continues. */
+    int w_minor = 0, w_other = 0, w_bishop_light = 0, w_bishop_dark = 0;
+    int b_minor = 0, b_other = 0, b_bishop_light = 0, b_bishop_dark = 0;
+
     for (int i = 0; i < 64; i++) {
         int8_t p = board->squares[i];
-        if (p > 0 && p != W_KING) w_pieces++;
-        if (p < 0 && p != B_KING) b_pieces++;
+        /* Square colour: (row + col) % 2 -> 0 = light, 1 = dark */
+        int parity = ((i / 8) + (i % 8)) % 2;
+
+        if (p > 0 && p != W_KING) {
+            if (p == W_BISHOP) {
+                w_minor++;
+                if (parity == 0) w_bishop_light++; else w_bishop_dark++;
+            } else if (p == W_KNIGHT) {
+                w_minor++;
+            } else {
+                w_other++;
+            }
+        }
+        if (p < 0 && p != B_KING) {
+            if (p == B_BISHOP) {
+                b_minor++;
+                if (parity == 0) b_bishop_light++; else b_bishop_dark++;
+            } else if (p == B_KNIGHT) {
+                b_minor++;
+            } else {
+                b_other++;
+            }
+        }
     }
-    if (w_pieces == 0 && b_pieces == 0) {
+
+    /* Total number of non-king pieces per side */
+    int w_total = w_minor + w_other;
+    int b_total = b_minor + b_other;
+
+    bool dead = false;
+
+    /* K vs K */
+    if (w_total == 0 && b_total == 0) {
+        dead = true;
+    }
+    /* K + one minor piece vs a bare king (and symmetrically) */
+    else if (w_total == 1 && w_minor == 1 && b_total == 0) {
+        dead = true;
+    }
+    else if (b_total == 1 && b_minor == 1 && w_total == 0) {
+        dead = true;
+    }
+    /* K+B vs K+B, both bishops on squares of the same colour */
+    else if (w_total == 1 && b_total == 1 &&
+             w_bishop_light + w_bishop_dark == 1 &&
+             b_bishop_light + b_bishop_dark == 1 &&
+             ((w_bishop_light && b_bishop_light) ||
+              (w_bishop_dark && b_bishop_dark))) {
+        dead = true;
+    }
+
+    if (dead) {
         snprintf(reason, reason_size, "Insufficient material: Draw");
         return GAME_RESULT_DRAW;
     }

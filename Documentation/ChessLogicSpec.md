@@ -62,4 +62,14 @@ After move is applied:
 4. If opponent has **0 legal moves**:
    - If `in_check == true`: **Checkmate** (Current player wins, opponent loses).
    - If `in_check == false`: **Stalemate** (Draw).
-5. Check for **Insufficient Material** (K vs K, K+N vs K, K+B vs K) -> Draw.
+5. Check for **Insufficient Material / dead position** -> Draw.
+   The following positions are dead (neither side can ever deliver checkmate):
+   - **K vs K**
+   - **K + one minor piece (Bishop/Knight) vs a bare King** (either colour)
+   - **K+B vs K+B where both bishops stand on squares of the same colour**
+
+   Every other combination still allows a possible mate and the game continues:
+   pawns, rooks, queens, two knights, bishops on opposite colours, ...
+
+   Implementation: `chess_evaluate_status()` counts the non-king pieces of each
+   side and the colour of every bishop, then applies the rules above.

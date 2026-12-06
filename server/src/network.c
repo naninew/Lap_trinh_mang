@@ -20,8 +20,9 @@ static const char *WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
 static void broadcast_idle_list(void);
 static void send_idle_list_to_session(ClientSession *sess);
-static void escape_json_str(const char *src, char *out, size_t out_size);
 static void handle_client_disconnect(ClientSession *sess);
+static void send_log_file_to_session(ClientSession *sess, const char *filename,
+                                     const char *content);
 
 /* ------------------------------------------------------------------ */
 /* Low-level socket helpers                                           */
@@ -379,6 +380,10 @@ static void send_idle_list_to_session(ClientSession *sess) {
                     e->can_challenge = 0;
                     snprintf(e->status_text, sizeof(e->status_text), "Rank Diff: %d (>10)", rank_diff);
                 }
+            } else if (tgt_sess->state == USER_STATE_CHALLENGING) {
+                e->tier = 2;
+                e->can_challenge = 0;
+                snprintf(e->status_text, sizeof(e->status_text), "Challenging...");
             } else {
                 e->tier = 2;
                 e->can_challenge = 0;
@@ -457,24 +462,34 @@ static void handle_client_disconnect(ClientSession *sess) {
                 const char *winner = is_white ? room->black_user : room->white_user;
                 int winner_delta = SCORE_WIN;
 
-                char go_msg[256];
+                Account *opp_acc = account_find(opp_sess->username);
+                char go_msg[320];
                 snprintf(go_msg, sizeof(go_msg),
-                    "{\"action\":\"GAME_OVER\",\"winner\":\"%s\",\"reason\":\"%s\",\"score_delta\":%d}",
-                    winner, room->result_reason, winner_delta);
+                    "{\"action\":\"GAME_OVER\",\"winner\":\"%s\",\"reason\":\"%s\",\"score_delta\":%d,"
+                    "\"new_score\":%d,\"new_rank\":%d}",
+                    winner, room->result_reason, winner_delta,
+                    opp_acc ? opp_acc->score : 0, opp_acc ? opp_acc->rank : 0);
                 send_to_session(opp_sess, go_msg);
 
-                char log_escaped[BUFFER_SIZE * 4];
-                escape_json_str(log_buf, log_escaped, sizeof(log_escaped));
-                char log_msg[BUFFER_SIZE * 4 + 128];
-                snprintf(log_msg, sizeof(log_msg),
-                    "{\"action\":\"LOG_FILE\",\"filename\":\"%s\",\"content\":\"%s\"}",
-                    log_file, log_escaped);
-                send_to_session(opp_sess, log_msg);
+                send_log_file_to_session(opp_sess, log_file, log_buf);
 
                 opp_sess->state = USER_STATE_IDLE;
                 opp_sess->room_id = 0;
             }
             room_close(room);
+        }
+    }
+
+    /* Release a pending challenge: the other player must not stay
+       blocked in USER_STATE_CHALLENGING waiting for an answer. */
+    if (sess->state == USER_STATE_CHALLENGING && sess->challenge_from[0] != '\0') {
+        ClientSession *other = find_session_by_username(sess->challenge_from);
+        if (other && other->active && other->state == USER_STATE_CHALLENGING) {
+            other->state = USER_STATE_IDLE;
+            other->challenge_from[0] = '\0';
+            other->challenge_target[0] = '\0';
+            send_to_session(other,
+                "{\"action\":\"CHALLENGE_ERR\",\"msg\":\"The other player disconnected.\"}");
         }
     }
 
@@ -488,6 +503,9 @@ static void handle_client_disconnect(ClientSession *sess) {
     sess->username[0] = '\0';
     sess->room_id = 0;
     sess->challenged_by[0] = '\0';
+    sess->challenge_from[0] = '\0';
+    sess->challenge_target[0] = '\0';
+    sess->challenge_time = 0;
 
     broadcast_idle_list();
 }
@@ -535,20 +553,22 @@ static bool extract_json_bool(const char *json, const char *key, bool default_va
     return default_val;
 }
 
-static void escape_json_str(const char *src, char *out, size_t out_size) {
-    size_t j = 0;
-    for (size_t i = 0; src[i] != '\0' && j < out_size - 2; i++) {
-        if (src[i] == '\"' || src[i] == '\\') {
-            if (j < out_size - 3) { out[j++] = '\\'; out[j++] = src[i]; }
-        } else if (src[i] == '\n') {
-            if (j < out_size - 3) { out[j++] = '\\'; out[j++] = 'n'; }
-        } else if (src[i] == '\r') {
-            if (j < out_size - 3) { out[j++] = '\\'; out[j++] = 'r'; }
-        } else {
-            out[j++] = src[i];
-        }
+/* Send a LOG_FILE frame to a client.
+   The frame is built in a dynamically sized buffer (log_build_file_message)
+   so a long match log is never truncated. */
+static void send_log_file_to_session(ClientSession *sess, const char *filename,
+                                     const char *content) {
+    if (!sess || !sess->active || !filename || !content) return;
+
+    char *msg = log_build_file_message(filename, content);
+    if (!msg) {
+        fprintf(stderr, "[ERROR] Out of memory building LOG_FILE for %s\n",
+                sess->username);
+        return;
     }
-    out[j] = '\0';
+
+    send_to_session(sess, msg);
+    free(msg);
 }
 
 static void process_app_message(ClientSession *sess, const char *msg) {
@@ -609,9 +629,23 @@ static void process_app_message(ClientSession *sess, const char *msg) {
     }
     else if (strcmp(action, "LOGOUT") == 0) {
         if (sess->logged_in) {
+            /* Release a pending challenge before logging out */
+            if (sess->state == USER_STATE_CHALLENGING && sess->challenge_from[0] != '\0') {
+                ClientSession *other = find_session_by_username(sess->challenge_from);
+                if (other && other->active && other->state == USER_STATE_CHALLENGING) {
+                    other->state = USER_STATE_IDLE;
+                    other->challenge_from[0] = '\0';
+                    other->challenge_target[0] = '\0';
+                    send_to_session(other, "{\"action\":\"CHALLENGE_ERR\",\"msg\":\"The other player logged out.\"}");
+                }
+            }
+
             sess->logged_in = false;
             sess->username[0] = '\0';
             sess->state = USER_STATE_DISCONNECTED;
+            sess->challenge_from[0] = '\0';
+            sess->challenge_target[0] = '\0';
+            sess->challenge_time = 0;
             send_to_session(sess, "{\"action\":\"LOGOUT_RESP\",\"status\":\"OK\"}");
             broadcast_idle_list();
         }
@@ -624,7 +658,13 @@ static void process_app_message(ClientSession *sess, const char *msg) {
         send_to_session(sess, "{\"action\":\"PONG\"}");
     }
     else if (strcmp(action, "CHALLENGE_REQ") == 0) {
-        if (!sess->logged_in || sess->state != USER_STATE_IDLE) return;
+        if (!sess->logged_in || sess->state != USER_STATE_IDLE) {
+            char resp[256];
+            snprintf(resp, sizeof(resp),
+                "{\"action\":\"CHALLENGE_ERR\",\"msg\":\"You are busy or already have a pending challenge.\"}");
+            send_to_session(sess, resp);
+            return;
+        }
         char target[MAX_USERNAME_LEN];
         extract_json_str(msg, "target", target, sizeof(target));
         int time_mode = extract_json_int(msg, "time_mode", 10);
@@ -651,15 +691,34 @@ static void process_app_message(ClientSession *sess, const char *msg) {
             return;
         }
 
-        /* Forward challenge to target player with time mode */
+        /* Forward challenge to target player with time mode.
+           Both sides move to USER_STATE_CHALLENGING so that:
+             - a player cannot send several challenges at once
+             - the challenge cannot be silently overwritten by another one
+             - the time mode belongs to THIS challenge, not to the session */
         tgt_sess->challenge_time_mode = time_mode;
-        snprintf(tgt_sess->challenged_by, sizeof(tgt_sess->challenged_by), "%s", sess->username);
+        snprintf(tgt_sess->challenge_from, sizeof(tgt_sess->challenge_from), "%s", sess->username);
+        tgt_sess->challenge_time = time(NULL);
+        tgt_sess->state = USER_STATE_CHALLENGING;
+
+        snprintf(sess->challenge_target, sizeof(sess->challenge_target), "%s", target);
+        snprintf(sess->challenge_from, sizeof(sess->challenge_from), "%s", target);
+        sess->challenge_time_mode = time_mode;
+        sess->challenge_time = time(NULL);
+        sess->state = USER_STATE_CHALLENGING;
+
         Account *my_acc = account_find(sess->username);
         char notif[256];
         snprintf(notif, sizeof(notif),
             "{\"action\":\"CHALLENGE_NOTIFY\",\"from\":\"%s\",\"score\":%d,\"rank\":%d,\"time_mode\":%d}",
             sess->username, my_acc ? my_acc->score : 100, my_acc ? my_acc->rank : 1, time_mode);
         send_to_session(tgt_sess, notif);
+
+        /* Acknowledge to the challenger so the UI can show "waiting..." */
+        char ack[256];
+        snprintf(ack, sizeof(ack),
+            "{\"action\":\"CHALLENGE_SENT\",\"to\":\"%s\",\"time_mode\":%d}", target, time_mode);
+        send_to_session(sess, ack);
     }
     else if (strcmp(action, "CHALLENGE_REPLY") == 0) {
         if (!sess->logged_in) return;
@@ -667,14 +726,30 @@ static void process_app_message(ClientSession *sess, const char *msg) {
         extract_json_str(msg, "from", from_user, sizeof(from_user));
         bool accept = extract_json_bool(msg, "accept", false);
 
+        /* The reply must match the challenge we actually received */
+        if (strcmp(sess->challenge_from, from_user) != 0) {
+            char resp[256];
+            snprintf(resp, sizeof(resp),
+                "{\"action\":\"CHALLENGE_ERR\",\"msg\":\"No pending challenge from '%s'.\"}", from_user);
+            send_to_session(sess, resp);
+            return;
+        }
+
         ClientSession *from_sess = find_session_by_username(from_user);
-        if (!from_sess || from_sess->state != USER_STATE_IDLE) {
+        if (!from_sess || from_sess->state != USER_STATE_CHALLENGING) {
             char resp[256];
             snprintf(resp, sizeof(resp),
                 "{\"action\":\"CHALLENGE_ERR\",\"msg\":\"Challenger is no longer available.\"}");
             send_to_session(sess, resp);
+            sess->state = USER_STATE_IDLE;
             return;
         }
+
+        /* Both sides are free again */
+        sess->state = USER_STATE_IDLE;
+        sess->challenge_from[0] = '\0';
+        from_sess->state = USER_STATE_IDLE;
+        from_sess->challenge_target[0] = '\0';
 
         if (!accept) {
             char resp[256];
@@ -693,7 +768,14 @@ static void process_app_message(ClientSession *sess, const char *msg) {
         GameRoom *room = room_create((int)white_sess->fd, white_sess->username, white_sess->ip,
                                      (int)black_sess->fd, black_sess->username, black_sess->ip,
                                      time_mode);
-        if (!room) return;
+        if (!room) {
+            char resp[256];
+            snprintf(resp, sizeof(resp),
+                "{\"action\":\"CHALLENGE_ERR\",\"msg\":\"Server has no free room right now.\"}");
+            send_to_session(sess, resp);
+            send_to_session(from_sess, resp);
+            return;
+        }
 
         white_sess->state = USER_STATE_IN_GAME;
         white_sess->room_id = room->room_id;
@@ -865,33 +947,35 @@ static void process_app_message(ClientSession *sess, const char *msg) {
                 account_update_score(room->black_user, SCORE_DRAW, 0);
             }
 
-            char go_w[256], go_b[256];
+            /* Send the new score/rank so the clients can update their
+               profile bar without waiting for the next login. */
+            Account *w_acc = w_sess ? account_find(w_sess->username) : NULL;
+            Account *b_acc = b_sess ? account_find(b_sess->username) : NULL;
+
+            char go_w[320], go_b[320];
             snprintf(go_w, sizeof(go_w),
-                "{\"action\":\"GAME_OVER\",\"winner\":\"%s\",\"reason\":\"%s\",\"score_delta\":%d}",
-                winner_name, reason, w_delta);
+                "{\"action\":\"GAME_OVER\",\"winner\":\"%s\",\"reason\":\"%s\",\"score_delta\":%d,"
+                "\"new_score\":%d,\"new_rank\":%d}",
+                winner_name, reason, w_delta,
+                w_acc ? w_acc->score : 0, w_acc ? w_acc->rank : 0);
             snprintf(go_b, sizeof(go_b),
-                "{\"action\":\"GAME_OVER\",\"winner\":\"%s\",\"reason\":\"%s\",\"score_delta\":%d}",
-                winner_name, reason, b_delta);
+                "{\"action\":\"GAME_OVER\",\"winner\":\"%s\",\"reason\":\"%s\",\"score_delta\":%d,"
+                "\"new_score\":%d,\"new_rank\":%d}",
+                winner_name, reason, b_delta,
+                b_acc ? b_acc->score : 0, b_acc ? b_acc->rank : 0);
 
             if (w_sess) send_to_session(w_sess, go_w);
             if (b_sess) send_to_session(b_sess, go_b);
 
             /* Generate and transmit match log report file */
             char log_raw[BUFFER_SIZE * 2];
-            char log_escaped[BUFFER_SIZE * 2];
             log_generate_match_report(room, log_raw, sizeof(log_raw));
             char log_file[64];
             snprintf(log_file, sizeof(log_file), "match_%d.log", room->room_id);
             log_save_to_disk(log_file, log_raw);
 
-            escape_json_str(log_raw, log_escaped, sizeof(log_escaped));
-            char log_msg[BUFFER_SIZE * 2 + 128];
-            snprintf(log_msg, sizeof(log_msg),
-                "{\"action\":\"LOG_FILE\",\"filename\":\"%s\",\"content\":\"%s\"}",
-                log_file, log_escaped);
-
-            if (w_sess) send_to_session(w_sess, log_msg);
-            if (b_sess) send_to_session(b_sess, log_msg);
+            if (w_sess) send_log_file_to_session(w_sess, log_file, log_raw);
+            if (b_sess) send_log_file_to_session(b_sess, log_file, log_raw);
 
             if (w_sess) { w_sess->state = USER_STATE_IDLE; w_sess->room_id = 0; }
             if (b_sess) { b_sess->state = USER_STATE_IDLE; b_sess->room_id = 0; }
@@ -915,33 +999,33 @@ static void process_app_message(ClientSession *sess, const char *msg) {
         ClientSession *b_sess = find_session_by_fd((socket_t)room->black_fd);
 
         const char *winner_name = is_white ? room->black_user : room->white_user;
-        char go_w[256], go_b[256];
+        Account *w_acc = w_sess ? account_find(w_sess->username) : NULL;
+        Account *b_acc = b_sess ? account_find(b_sess->username) : NULL;
+
+        char go_w[320], go_b[320];
         snprintf(go_w, sizeof(go_w),
-            "{\"action\":\"GAME_OVER\",\"winner\":\"%s\",\"reason\":\"%s\",\"score_delta\":%d}",
-            winner_name, room->result_reason, is_white ? -3 : 3);
+            "{\"action\":\"GAME_OVER\",\"winner\":\"%s\",\"reason\":\"%s\",\"score_delta\":%d,"
+            "\"new_score\":%d,\"new_rank\":%d}",
+            winner_name, room->result_reason, is_white ? -3 : 3,
+            w_acc ? w_acc->score : 0, w_acc ? w_acc->rank : 0);
         snprintf(go_b, sizeof(go_b),
-            "{\"action\":\"GAME_OVER\",\"winner\":\"%s\",\"reason\":\"%s\",\"score_delta\":%d}",
-            winner_name, room->result_reason, is_white ? 3 : -3);
+            "{\"action\":\"GAME_OVER\",\"winner\":\"%s\",\"reason\":\"%s\",\"score_delta\":%d,"
+            "\"new_score\":%d,\"new_rank\":%d}",
+            winner_name, room->result_reason, is_white ? 3 : -3,
+            b_acc ? b_acc->score : 0, b_acc ? b_acc->rank : 0);
 
         if (w_sess) send_to_session(w_sess, go_w);
         if (b_sess) send_to_session(b_sess, go_b);
 
         /* Generate and transfer match log report */
         char log_raw[BUFFER_SIZE * 2];
-        char log_escaped[BUFFER_SIZE * 2];
         log_generate_match_report(room, log_raw, sizeof(log_raw));
         char log_file[64];
         snprintf(log_file, sizeof(log_file), "match_%d.log", room->room_id);
         log_save_to_disk(log_file, log_raw);
 
-        escape_json_str(log_raw, log_escaped, sizeof(log_escaped));
-        char log_msg[BUFFER_SIZE * 2 + 128];
-        snprintf(log_msg, sizeof(log_msg),
-            "{\"action\":\"LOG_FILE\",\"filename\":\"%s\",\"content\":\"%s\"}",
-            log_file, log_escaped);
-
-        if (w_sess) send_to_session(w_sess, log_msg);
-        if (b_sess) send_to_session(b_sess, log_msg);
+        if (w_sess) send_log_file_to_session(w_sess, log_file, log_raw);
+        if (b_sess) send_log_file_to_session(b_sess, log_file, log_raw);
 
         if (w_sess) { w_sess->state = USER_STATE_IDLE; w_sess->room_id = 0; }
         if (b_sess) { b_sess->state = USER_STATE_IDLE; b_sess->room_id = 0; }
@@ -1132,6 +1216,52 @@ static void check_heartbeats(void) {
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* Pending challenge timeout                                           */
+/*                                                                     */
+/* A challenge that is never answered must not block either player     */
+/* forever: both sides would stay in USER_STATE_CHALLENGING and could  */
+/* not play any other game.                                            */
+/* ------------------------------------------------------------------ */
+static void check_challenge_timeouts(void) {
+    time_t now = time(NULL);
+
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        ClientSession *sess = &g_sessions[i];
+        if (!sess->active || sess->state != USER_STATE_CHALLENGING) continue;
+        if (sess->challenge_time <= 0) continue;
+        if ((now - sess->challenge_time) < CHALLENGE_TIMEOUT) continue;
+
+        /* The challenge expired: release both sides */
+        char other[MAX_USERNAME_LEN];
+        snprintf(other, sizeof(other), "%s", sess->challenge_from);
+
+        sess->state = USER_STATE_IDLE;
+        sess->challenge_from[0] = '\0';
+        sess->challenge_target[0] = '\0';
+
+        if (other[0] != '\0') {
+            ClientSession *other_sess = find_session_by_username(other);
+            if (other_sess && other_sess->active &&
+                other_sess->state == USER_STATE_CHALLENGING) {
+                other_sess->state = USER_STATE_IDLE;
+                other_sess->challenge_from[0] = '\0';
+                other_sess->challenge_target[0] = '\0';
+
+                char msg[256];
+                snprintf(msg, sizeof(msg),
+                    "{\"action\":\"CHALLENGE_ERR\",\"msg\":\"Challenge from '%s' expired.\"}", other);
+                send_to_session(other_sess, msg);
+            }
+        }
+
+        char msg[256];
+        snprintf(msg, sizeof(msg),
+            "{\"action\":\"CHALLENGE_ERR\",\"msg\":\"Challenge expired (no answer).\"}");
+        send_to_session(sess, msg);
+    }
+}
+
 static void check_room_timeouts(void) {
     time_t now = time(NULL);
     for (int i = 0; i < MAX_ROOMS; i++) {
@@ -1158,33 +1288,32 @@ static void check_room_timeouts(void) {
             ClientSession *w_sess = find_session_by_fd((socket_t)room->white_fd);
             ClientSession *b_sess = find_session_by_fd((socket_t)room->black_fd);
             const char *winner_name = white_timeout ? room->black_user : room->white_user;
+            Account *w_acc = w_sess ? account_find(w_sess->username) : NULL;
+            Account *b_acc = b_sess ? account_find(b_sess->username) : NULL;
 
-            char go_w[256], go_b[256];
+            char go_w[320], go_b[320];
             snprintf(go_w, sizeof(go_w),
-                "{\"action\":\"GAME_OVER\",\"winner\":\"%s\",\"reason\":\"%s\",\"score_delta\":%d}",
-                winner_name, room->result_reason, white_timeout ? -3 : 3);
+                "{\"action\":\"GAME_OVER\",\"winner\":\"%s\",\"reason\":\"%s\",\"score_delta\":%d,"
+                "\"new_score\":%d,\"new_rank\":%d}",
+                winner_name, room->result_reason, white_timeout ? -3 : 3,
+                w_acc ? w_acc->score : 0, w_acc ? w_acc->rank : 0);
             snprintf(go_b, sizeof(go_b),
-                "{\"action\":\"GAME_OVER\",\"winner\":\"%s\",\"reason\":\"%s\",\"score_delta\":%d}",
-                winner_name, room->result_reason, white_timeout ? 3 : -3);
+                "{\"action\":\"GAME_OVER\",\"winner\":\"%s\",\"reason\":\"%s\",\"score_delta\":%d,"
+                "\"new_score\":%d,\"new_rank\":%d}",
+                winner_name, room->result_reason, white_timeout ? 3 : -3,
+                b_acc ? b_acc->score : 0, b_acc ? b_acc->rank : 0);
 
             if (w_sess) send_to_session(w_sess, go_w);
             if (b_sess) send_to_session(b_sess, go_b);
 
             char log_raw[BUFFER_SIZE * 2];
-            char log_escaped[BUFFER_SIZE * 2];
             log_generate_match_report(room, log_raw, sizeof(log_raw));
             char log_file[64];
             snprintf(log_file, sizeof(log_file), "match_%d.log", room->room_id);
             log_save_to_disk(log_file, log_raw);
-            escape_json_str(log_raw, log_escaped, sizeof(log_escaped));
 
-            char log_msg[BUFFER_SIZE * 2 + 128];
-            snprintf(log_msg, sizeof(log_msg),
-                "{\"action\":\"LOG_FILE\",\"filename\":\"%s\",\"content\":\"%s\"}",
-                log_file, log_escaped);
-
-            if (w_sess) send_to_session(w_sess, log_msg);
-            if (b_sess) send_to_session(b_sess, log_msg);
+            if (w_sess) send_log_file_to_session(w_sess, log_file, log_raw);
+            if (b_sess) send_log_file_to_session(b_sess, log_file, log_raw);
 
             if (w_sess) { w_sess->state = USER_STATE_IDLE; w_sess->room_id = 0; }
             if (b_sess) { b_sess->state = USER_STATE_IDLE; b_sess->room_id = 0; }
@@ -1205,6 +1334,7 @@ void net_run_loop(socket_t server_fd) {
             last_timeout_check = now_sec;
             check_room_timeouts();
             check_heartbeats();
+            check_challenge_timeouts();
         }
 
         fd_set read_fds;

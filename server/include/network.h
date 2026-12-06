@@ -41,7 +41,6 @@ typedef struct {
     UserState state;
     int room_id;
     char challenged_by[MAX_USERNAME_LEN];
-    int challenge_time_mode;
 
     /* Pending output (non-blocking send queue) */
     char tx_buf[OUTPUT_BUFFER_SIZE];
@@ -51,6 +50,12 @@ typedef struct {
     /* Heartbeat bookkeeping */
     time_t last_recv_time;   /* last time we received anything from this peer */
     time_t last_ping_time;   /* last time we sent a heartbeat */
+
+    /* Pending outgoing challenge (state == USER_STATE_CHALLENGING) */
+    char challenge_target[MAX_USERNAME_LEN];  /* who we challenged */
+    char challenge_from[MAX_USERNAME_LEN];    /* who challenged us */
+    int challenge_time_mode;
+    time_t challenge_time;                    /* when the challenge was made */
 } ClientSession;
 
 /* Report a fatal session error (e.g. output buffer overflow) to the owner */

@@ -47,7 +47,8 @@ A client that silently disappears (Wi-Fi off, phone in sleep, cable unplugged) k
 
 ## 6. File Transfer Over TCP Socket
 Applying concepts from Week 4 and Week 7/8 file transfer assignments:
-- At the end of every match, the server generates a structured log file in `server/logs/match_<id>.log`.
+- At the end of every match, the server generates a structured log file in `logs/match_<id>.log` (relative to the server's working directory, i.e. `server/logs/` when started through `run_server.bat`).
 - The file content is read from disk into memory buffers.
 - The file payload is transferred across the socket connection to both players.
+- The JSON frame is built in a **dynamically sized** buffer: the escaped content is longer than the raw log (a newline becomes two characters, a control character up to six), so a fixed-size buffer would silently cut the log short.
 - Client saves the received file in `client/logs/` and presents it visually to the user.

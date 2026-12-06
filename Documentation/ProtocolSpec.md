@@ -100,6 +100,21 @@ Server reads and writes standard frames:
     "msg": "Target player rank (15) is outside +/-10 range of your rank (1)."
   }
   ```
+  `CHALLENGE_ERR` is also sent when:
+  - the sender already has a pending challenge (`"You are busy or already have a pending challenge."`)
+  - the reply does not name the pending challenger (`"No pending challenge from 'bob'."`)
+  - the pending challenge expired (`"Challenge expired (no answer)."`)
+  - the other player logged out or disconnected
+
+* **Challenge Acknowledgement** (`S -> C`):
+  ```json
+  {"action": "CHALLENGE_SENT", "to": "bob", "time_mode": 10}
+  ```
+  Sent to the challenger once the challenge has been accepted by the server
+  and forwarded. Both players are now in the `USER_STATE_CHALLENGING` state
+  until they accept/decline, the challenge expires (`CHALLENGE_TIMEOUT` = 30 s),
+  or one of them disconnects.
+
 * **Incoming Challenge Notification** (`S -> C`):
   ```json
   {"action": "CHALLENGE_NOTIFY", "from": "alice", "score": 100, "rank": 1, "time_mode": 10}
@@ -108,6 +123,8 @@ Server reads and writes standard frames:
   ```json
   {"action": "CHALLENGE_REPLY", "from": "alice", "accept": true}
   ```
+  The `from` field must match the challenger of the pending challenge;
+  otherwise the server answers `CHALLENGE_ERR` and ignores the reply.
 
 ---
 
@@ -183,10 +200,14 @@ Server reads and writes standard frames:
     "action": "GAME_OVER",
     "winner": "alice",
     "reason": "Resignation / Checkmate",
+    "score_delta": 3,
     "new_score": 103,
-    "delta": 3
+    "new_rank": 1
   }
   ```
+  `new_score` and `new_rank` are the authoritative values computed by the
+  server after the match, so the client can update its profile bar
+  immediately without waiting for the next login.
 
 ---
 
@@ -199,3 +220,7 @@ Server reads and writes standard frames:
     "content": "=== MATCH REPORT LOG ===\nMatch ID: 1\n..."
   }
   ```
+  The frame is built in a dynamically sized buffer: the JSON-escaped
+  content is longer than the raw log (a newline becomes two characters and
+  a control character up to six), so a fixed-size buffer would cut the log
+  short. The log file itself is written to the `logs/` directory.

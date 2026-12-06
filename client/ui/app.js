@@ -179,7 +179,7 @@ function handleServerEvent(data) {
 
                 if (document.getElementById('matchSection').style.display !== 'none') {
                     document.getElementById('matchSection').style.display = 'none';
-                    alert('The server has restarted. Previous match ended. Returned to lobby.');
+                    showAlert('The server has restarted. Previous match ended. Returned to lobby.', 'error');
                 }
                 document.getElementById('lobbySection').style.display = 'block';
                 startLobbyRefresh();
@@ -208,13 +208,29 @@ function handleServerEvent(data) {
             renderIdleList(data.players || []);
             break;
         case 'CHALLENGE_ERR':
-            alert(data.msg);
+            showAlert(data.msg, 'error');
+            challengeTargetUser = '';
+            break;
+        case 'CHALLENGE_SENT':
+            /* The server accepted our challenge: we are waiting for an answer */
+            showAlert(`Challenge sent to ${data.to}. Waiting for a reply...`, 'success');
             break;
         case 'CHALLENGE_NOTIFY':
             pendingChallenger = data.from;
             const modeName = (data.time_mode === 60) ? 'Classical (60 mins)' : 'Rapid (10 mins)';
-            document.getElementById('challengePromptText').innerHTML =
-                `Player <strong>${data.from}</strong> (Rank #${data.rank}, ${data.score} pts) challenged you to a <strong>${modeName}</strong> match.`;
+            /* Build the message with DOM APIs: the challenger name comes from
+               the network and must never be injected as raw HTML. */
+            const promptEl = document.getElementById('challengePromptText');
+            promptEl.innerHTML = '';
+            const strongName = document.createElement('strong');
+            strongName.textContent = String(data.from);
+            promptEl.appendChild(strongName);
+            promptEl.appendChild(document.createTextNode(
+                ` (Rank #${data.rank}, ${data.score} pts) challenged you to a `));
+            const strongMode = document.createElement('strong');
+            strongMode.textContent = modeName;
+            promptEl.appendChild(strongMode);
+            promptEl.appendChild(document.createTextNode(' match.'));
             document.getElementById('challengeModal').style.display = 'flex';
             break;
         case 'GAME_START':
@@ -279,13 +295,29 @@ function handleServerEvent(data) {
             renderBoard();
             break;
         case 'MOVE_REJECT':
-            alert('Illegal move: ' + data.msg);
+            /* Do not use alert(): it blocks the JS event loop, which would
+               freeze the chess clock and the WebSocket message pump. */
+            showAlert('Illegal move: ' + data.msg, 'error');
             selectedSq = -1;
             validMoves = [];
             renderBoard();
             break;
         case 'GAME_OVER':
             if (clockTimer) clearInterval(clockTimer);
+            /* The server sends the authoritative new score/rank so the
+               profile bar is correct right away instead of only after
+               the next login. */
+            if (typeof data.new_score === 'number') {
+                myScore = data.new_score;
+            } else if (typeof data.score_delta === 'number') {
+                myScore += data.score_delta;
+            }
+            if (typeof data.new_rank === 'number') {
+                myRank = data.new_rank;
+                document.getElementById('myRank').innerText = 'Rank #' + myRank;
+            }
+            document.getElementById('myScore').innerText = myScore + ' pts';
+            document.getElementById('boardMyScore').innerText = myScore + ' pts';
             document.getElementById('gameOverTitle').innerText =
                 (data.winner === myUser) ? '🎉 You WON (+3 pts)!' : 'Game Over!';
             document.getElementById('gameOverSummary').innerText =
@@ -462,8 +494,16 @@ function renderCapturedTray(elementId, capturedArray, isCapturerWhite) {
         if (n > 0) {
             const grp = document.createElement('span');
             grp.className = 'cap-group';
-            const displayGlyph = PIECE_GLYPHS[isCapturerWhite ? -type : type] || '';
-            grp.innerHTML = `<span class="cap-symbol">${displayGlyph}</span>${n > 1 ? `<span class="cap-num">x${n}</span>` : ''}`;
+            const sym = document.createElement('span');
+            sym.className = 'cap-symbol';
+            sym.textContent = PIECE_GLYPHS[isCapturerWhite ? -type : type] || '';
+            grp.appendChild(sym);
+            if (n > 1) {
+                const num = document.createElement('span');
+                num.className = 'cap-num';
+                num.textContent = 'x' + n;
+                grp.appendChild(num);
+            }
             tray.appendChild(grp);
         }
     });
@@ -479,7 +519,21 @@ function appendLiveMove(from, to) {
         const turnNum = Math.floor(moveHistoryCount / 2) + 1;
         const tr = document.createElement('tr');
         tr.id = `moveRow_${turnNum}`;
-        tr.innerHTML = `<td>${turnNum}.</td><td id="wMove_${turnNum}">${notation}</td><td id="bMove_${turnNum}">...</td>`;
+
+        const numCell = document.createElement('td');
+        numCell.textContent = turnNum + '.';
+
+        const wCell = document.createElement('td');
+        wCell.id = `wMove_${turnNum}`;
+        wCell.textContent = notation;
+
+        const bCell = document.createElement('td');
+        bCell.id = `bMove_${turnNum}`;
+        bCell.textContent = '...';
+
+        tr.appendChild(numCell);
+        tr.appendChild(wCell);
+        tr.appendChild(bCell);
         tbody.appendChild(tr);
     } else {
         /* Append Black move to existing row */
@@ -512,19 +566,45 @@ function renderIdleList(players) {
             tr.classList.add('offline-row');
         }
 
-        tr.innerHTML = `
-            <td><strong>#${p.rank}</strong></td>
-            <td>${p.user} ${isOnline ? '<span style="color:#629924; font-size:0.75rem;">●</span>' : '<span style="color:#aaa; font-size:0.75rem;">○</span>'}</td>
-            <td>${p.score} pts</td>
-            <td>
-                <button class="btn btn-sm ${canChallenge ? 'btn-primary' : 'btn-secondary'}"
-                        onclick="promptChallenge('${p.user}')"
-                        ${canChallenge ? '' : 'disabled'}
-                        title="${statusText}">
-                    ${canChallenge ? 'Challenge' : statusText}
-                </button>
-            </td>
-        `;
+        /* Build the row with DOM APIs instead of innerHTML.
+           The username comes from the server and is therefore untrusted:
+           injecting it into innerHTML (or into an inline onclick="..." handler)
+           would allow XSS and would break the whole lobby for a name
+           containing a quote. */
+        const rankCell = document.createElement('td');
+        const rankStrong = document.createElement('strong');
+        rankStrong.textContent = '#' + p.rank;
+        rankCell.appendChild(rankStrong);
+
+        const userCell = document.createElement('td');
+        const userSpan = document.createElement('strong');
+        userSpan.textContent = p.user;
+        userCell.appendChild(userSpan);
+        const dot = document.createElement('span');
+        dot.style.color = isOnline ? '#629924' : '#aaa';
+        dot.style.fontSize = '0.75rem';
+        dot.textContent = isOnline ? ' ●' : ' ○';
+        userCell.appendChild(dot);
+
+        const scoreCell = document.createElement('td');
+        scoreCell.textContent = p.score + ' pts';
+
+        const actionCell = document.createElement('td');
+        const btn = document.createElement('button');
+        btn.className = 'btn btn-sm ' + (canChallenge ? 'btn-primary' : 'btn-secondary');
+        btn.textContent = canChallenge ? 'Challenge' : statusText;
+        btn.title = statusText;
+        if (canChallenge) {
+            btn.addEventListener('click', () => promptChallenge(String(p.user)));
+        } else {
+            btn.disabled = true;
+        }
+        actionCell.appendChild(btn);
+
+        tr.appendChild(rankCell);
+        tr.appendChild(userCell);
+        tr.appendChild(scoreCell);
+        tr.appendChild(actionCell);
         tbody.appendChild(tr);
     });
 }
@@ -555,10 +635,34 @@ function returnToLobbyFromMatch() {
 }
 
 function showAlert(msg, type) {
+    /* Non-blocking notification.
+       alert() would freeze the JS event loop, which stops the chess clock
+       and the WebSocket message pump, so a toast is used instead. */
+    const kind = type || 'info';
+
+    const container = document.getElementById('toastContainer');
+    if (container) {
+        const toast = document.createElement('div');
+        toast.className = 'toast ' + kind;
+        /* textContent: the message may contain a player name */
+        toast.textContent = String(msg);
+        container.appendChild(toast);
+        requestAnimationFrame(() => toast.classList.add('show'));
+
+        setTimeout(() => {
+            toast.classList.remove('show');
+            setTimeout(() => toast.remove(), 300);
+        }, 4000);
+        return;
+    }
+
+    /* Fallback for the login screen (no toast container) */
     const alertEl = document.getElementById('authAlert');
-    alertEl.className = 'alert-box ' + type;
-    alertEl.innerText = msg;
-    alertEl.style.display = 'block';
+    if (alertEl) {
+        alertEl.className = 'alert-box ' + kind;
+        alertEl.innerText = String(msg);
+        alertEl.style.display = 'block';
+    }
 }
 
 function sendOrConnectAuth(action, u, p) {
