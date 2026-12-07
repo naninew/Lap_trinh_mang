@@ -1,75 +1,66 @@
-# Chess Engine Specification (Pure C)
+# Đặc tả Bộ kiểm tra Luật Cờ Vua
 
-## 1. Board Representation
+## 1. Biểu diễn Bàn cờ
 
-The board is represented as a single-dimensional 64-element array of 8-bit integers (`int8_t squares[64]`):
-```
-  8 | 56 57 58 59 60 61 62 63   (Black side)
+Bàn cờ được lưu bằng mảng 1 chiều 64 phần tử kiểu `int8_t squares[64]`:
+```text
+  8 | 56 57 58 59 60 61 62 63   (Phía quân Đen)
   7 | 48 49 50 51 52 53 54 55
   6 | 40 41 42 43 44 45 46 47
   5 | 32 33 34 35 36 37 38 39
   4 | 24 25 26 27 28 29 30 31
   3 | 16 17 18 19 20 21 22 23
   2 |  8  9 10 11 12 13 14 15
-  1 |  0  1  2  3  4  5  6  7   (White side)
+  1 |  0  1  2  3  4  5  6  7   (Phía quân Trắng)
     +------------------------
        a  b  c  d  e  f  g  h
 ```
 
-### 1.1. Piece Encoding
-- Empty: `0`
-- White pieces (positive): Pawn = `+1`, Knight = `+2`, Bishop = `+3`, Rook = `+4`, Queen = `+5`, King = `+6`
-- Black pieces (negative): Pawn = `-1`, Knight = `-2`, Bishop = `-3`, Rook = `-4`, Queen = `-5`, King = `-6`
+### 1.1. Mã hóa Quân cờ
+- Ô trống: `0`
+- Quân Trắng (số dương): Tốt = `+1`, Mã = `+2`, Tượng = `+3`, Xe = `+4`, Hậu = `+5`, Vua = `+6`
+- Quân Đen (số âm): Tốt = `-1`, Mã = `-2`, Tượng = `-3`, Xe = `-4`, Hậu = `-5`, Vua = `-6`
 
 ---
 
-## 2. Move Validation Pipeline
+## 2. Quy trình Kiểm tra Nước đi (`chess_validate_and_apply`)
 
-When a client submits `MOVE_REQ(from, to, promo)`, the C engine validates it through 4 sequential stages:
+Khi client gửi lệnh `MOVE <from> <to> [promo]`, server C kiểm tra qua 4 bước tuần tự:
 
-### Stage 1: Basic Validity
-- Verify `from` and `to` are within $[0, 63]$ and $from \ne to$.
-- Verify square `from` contains a piece belonging to the active player.
-- Verify square `to` does not contain a friendly piece.
+### Bước 1: Kiểm tra hợp lệ cơ bản
+- `from` và `to` phải nằm trong `[0, 63]` và `from != to`.
+- Ô `from` phải chứa quân thuộc màu đang đến lượt đi.
+- Ô `to` không được chứa quân cùng màu.
 
-### Stage 2: Geometric & Path Legality
-- **Pawn**:
-  - Single step forward: target square must be empty.
-  - Double step forward: only from rank 2 (White) or rank 7 (Black); both intermediate and target squares must be empty.
-  - Diagonal capture: target square must contain an enemy piece, or match `en_passant_sq`.
-  - Promotion: pawn moving to rank 8 (White) or rank 1 (Black) requires promotion to Queen/Rook/Bishop/Knight.
-- **Knight**: Valid hops: $|\Delta rank| \cdot |\Delta file| = 2$. Bypasses obstacles.
-- **Bishop**: $|\Delta rank| = |\Delta file|$; all intermediate squares along the diagonal must be empty.
-- **Rook**: $\Delta rank = 0$ or $\Delta file = 0$; all intermediate squares along the rank/file must be empty.
-- **Queen**: Combines Bishop and Rook path rules.
-- **King**: 1 step in any direction. Castling requires:
-  - King and corresponding Rook have not moved.
-  - Intermediate squares are empty.
-  - King is not currently in check, and does not pass through or land on an attacked square.
+### Bước 2: Luật di chuyển & Đường đi (`chess_is_move_pseudo_legal`)
+- **Tốt (Pawn)**:
+  - Tiến 1 ô thẳng: ô đích phải trống.
+  - Tiến 2 ô ở lượt đầu: chỉ từ hàng 2 (Trắng) hoặc hàng 7 (Đen); cả ô trung gian và ô đích phải trống.
+  - Ăn chéo 1 ô: ô đích có quân đối phương hoặc trùng ô bắt tốt qua đường (`en_passant`).
+  - Phong cấp: tốt đi tới hàng cuối (hàng 8 với Trắng, hàng 1 với Đen) sẽ phong Hậu/Xe/Tượng/Mã (mặc định Hậu nếu không chỉ định).
+- **Mã (Knight)**: Nhảy hình chữ L (`|Δhàng| * |Δcột| == 2`), không bị cản đường.
+- **Tượng (Bishop)**: Đi chéo (`|Δhàng| == |Δcột|`), các ô trung gian phải trống.
+- **Xe (Rook)**: Đi ngang/dọc (`Δhàng == 0` hoặc `Δcột == 0`), các ô trung gian phải trống.
+- **Hậu (Queen)**: Kết hợp luật đi của Tượng và Xe.
+- **Vua (King)**: Đi 1 ô mọi hướng. Nhập thành (Castling) hợp lệ khi:
+  - Vua và Xe tương ứng chưa từng di chuyển.
+  - Các ô giữa Vua và Xe đều trống.
+  - Vua hiện không bị chiếu, không đi qua ô bị chiếu và không dừng ở ô bị chiếu.
 
-### Stage 3: King Safety & Pin Check
-- Clone board state: `ChessBoard temp = *board;`
-- Apply proposed move to `temp`.
-- Locate active player's King square.
-- Call `is_square_attacked(&temp, king_sq, opponent_color)`.
-- If King is attacked, the move is rejected with `ERR_KING_IN_CHECK`.
+### Bước 3: Kiểm tra An toàn Vua
+- Sao chép bàn cờ tạm `ChessBoard temp = *board;`.
+- Áp dụng thử nước đi lên `temp`.
+- Tìm vị trí Vua của bên vừa đi và gọi `chess_is_square_attacked()`.
+- Nếu Vua vẫn bị chiếu, nước đi bị từ chối (`Nước đi không hợp lệ: Vua đang bị chiếu`).
 
-### Stage 4: Game Termination Check
-After move is applied:
-1. Locate opponent King.
-2. Determine if opponent King is currently attacked (`in_check`).
-3. Generate all pseudo-legal moves for the opponent and test if any move leaves their King safe.
-4. If opponent has **0 legal moves**:
-   - If `in_check == true`: **Checkmate** (Current player wins, opponent loses).
-   - If `in_check == false`: **Stalemate** (Draw).
-5. Check for **Insufficient Material / dead position** -> Draw.
-   The following positions are dead (neither side can ever deliver checkmate):
-   - **K vs K**
-   - **K + one minor piece (Bishop/Knight) vs a bare King** (either colour)
-   - **K+B vs K+B where both bishops stand on squares of the same colour**
-
-   Every other combination still allows a possible mate and the game continues:
-   pawns, rooks, queens, two knights, bishops on opposite colours, ...
-
-   Implementation: `chess_evaluate_status()` counts the non-king pieces of each
-   side and the colour of every bishop, then applies the rules above.
+### Bước 4: Đánh giá Kết thúc Ván đấu (`chess_evaluate_status`)
+Sau khi nước đi được áp dụng:
+1. Tìm Vua đối phương và kiểm tra xem có đang bị chiếu hay không (`in_check`).
+2. Kiểm tra đối phương còn nước đi hợp lệ nào không (`chess_has_legal_moves()`).
+3. Nếu đối phương **không còn nước hợp lệ**:
+   - `in_check == true`: **Chiếu bí (Checkmate)** -> bên vừa đi thắng (`+3` điểm), đối phương thua (`-3` điểm).
+   - `in_check == false`: **Hết nước đi (Stalemate)** -> **Hòa** (`0` điểm).
+4. Kiểm tra **Không đủ quân chiếu bí** -> **Hòa** (`0` điểm) trong các thế cờ chết:
+   - Vua đấu Vua (`K vs K`)
+   - Vua + 1 quân nhẹ (Tượng/Mã) đấu Vua trần
+   - Vua + Tượng đấu Vua + Tượng cùng màu ô

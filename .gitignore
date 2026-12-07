@@ -31,7 +31,7 @@
 # Compiled binaries (no extension - Linux/WSL build output)
 /server/server
 /client/client_cli/client_cli
-/test/test_engine
+/client/client_gui/client_gui
 
 # Executables
 *.exe
@@ -60,6 +60,8 @@ dkms.conf
 *.dwo
 
 *.log
+logs/
+slide/
 
 # Atomic save temporary files (accounts.txt.tmp)
 *.tmp

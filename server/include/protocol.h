@@ -12,18 +12,6 @@
 #define MAX_FILENAME_LEN 128
 #define RANK_DIFF_LIMIT 10
 
-/* Outgoing buffer per session: must hold a full match log frame (LOG_FILE) */
-#define OUTPUT_BUFFER_SIZE (BUFFER_SIZE * 16)
-
-/* Heartbeat: server pings every HEARTBEAT_INTERVAL seconds.
-   A session that sends nothing for HEARTBEAT_TIMEOUT seconds is dropped
-   (detects silently dead clients / lost network). */
-#define HEARTBEAT_INTERVAL 15
-#define HEARTBEAT_TIMEOUT 45
-
-/* A pending challenge expires after this many seconds */
-#define CHALLENGE_TIMEOUT 30
-
 #define SCORE_WIN 3
 #define SCORE_DRAW 0
 #define SCORE_LOSS -3

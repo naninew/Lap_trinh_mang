@@ -1,56 +1,29 @@
-# NetChess System Architecture
+# Kiến trúc Hệ thống NetChess
 
-## 1. Overview
-NetChess is a client-server online chess platform designed for the **IT4062 - Network Programming** course at Hanoi University of Science and Technology (HUST). The system implements 100% of its networking, chess rule validation, ranking calculation, and match logging in the C programming language, while utilizing a lightweight, zero-dependency HTML/CSS/JavaScript interface strictly for visual presentation.
+## 1. Tổng quan
+NetChess được xây dựng hoàn toàn bằng ngôn ngữ **C** theo mô hình **Client-Server** trên nền **TCP Socket**, áp dụng các kiến thức môn **IT4062 - Lập trình mạng (HUST)**.
 
-## 2. Layered Architecture
+## 2. Sơ đồ kiến trúc
 
-```
-+-------------------------------------------------------------------------------+
-|                                CLIENT LAYER                                   |
-|                                                                               |
-|   +-----------------------------------------------------------------------+   |
-|   |                  Zero-Dependency Web UI (Lichess Style)               |   |
-|   |   - Modern light wooden board (#f0d9b5 / #b58863), SVG pieces         |   |
-|   |   - Captures user clicks and sends moves via standard WebSocket frame |   |
-|   |   - Renders board state, active players, and match logs               |   |
-|   |   - Zero game logic, zero npm dependencies, zero build steps          |   |
-|   +-----------------------------------------------------------------------+   |
-|                                      |                                        |
-|                                      | WebSocket (RFC 6455) / Raw TCP         |
-+--------------------------------------|----------------------------------------+
-                                       |
-+--------------------------------------|----------------------------------------+
-|                                SERVER LAYER                                   |
-|                                      |                                        |
-|   +----------------------------------v------------------------------------+   |
-|   |                     I/O Multiplexing Core                             |   |
-|   |   - Single-threaded event loop driven by POSIX / Winsock select()     |   |
-|   |   - Handles multiple concurrent clients non-blockingly                |   |
-|   +----------------------------------+------------------------------------+   |
-|                                      |                                        |
-|   +----------------------------------v------------------------------------+   |
-|   |                   Protocol Framing & Handshake                        |   |
-|   |   - Standalone SHA-1 and Base64 implementations in pure C             |   |
-|   |   - Decodes/encodes WebSocket frames and Raw TCP packets              |   |
-|   +----------------------------------+------------------------------------+   |
-|                                      |                                        |
-|   +----------------------------------v------------------------------------+   |
-|   |                     Core Logic Modules (Pure C)                       |   |
-|   |   - Account Manager: Auth, accounts.txt disk sync, Leaderboard sorting|   |
-|   |   - Challenge Manager: Enforces |Rank_A - Rank_B| <= 10               |   |
-|   |   - Chess Rule Engine: 8x8 Board, Move legality, Check/Checkmate/Stale|   |
-|   |   - Game Coordinator: Turn management, Resignation (-3 pts), Rematch  |   |
-|   |   - File Transfer Engine: Match log generation & socket transmission  |   |
-|   +-----------------------------------------------------------------------+   |
-+-------------------------------------------------------------------------------+
+```text
++----------------------------------+       TCP Socket (Port 8888)       +----------------------------------+
+|            C CLIENT              | <================================> |            C SERVER              |
+|  - client_gui.c (GTK3 bấm chuột) |   Text-line (\n) + Length-Prefix   |                                  |
+|  - client_cli.c (Terminal ASCII) |         (LOG_BEGIN <n> bytes)      |  main.c         (khởi tạo)       |
+|  - Main thread: UI / nhập lệnh   |                                    |  network.c      (select() loop)  |
+|  - Recv thread: nhận bất đồng bộ,|                                    |  handler.c      (FSM & lệnh)     |
+|    cập nhật bàn cờ & lưu .log    |                                    |  account.c      (accounts.txt)   |
++----------------------------------+                                    |  game_room.c    (quản lý phòng)  |
+                                                                        |  chess_engine.c (luật cờ vua)    |
+                                                                        |  file_transfer.c (tạo/ghi log)   |
+                                                                        +----------------------------------+
 ```
 
-## 3. Client-Server Communication Flow
-1. **Connection**: Client establishes TCP connection to server (default port `8888`).
-2. **Handshake**: Browser initiates HTTP Upgrade to WebSocket (`GET / HTTP/1.1`). C server processes header, computes `Sec-WebSocket-Accept` using internal SHA-1 and Base64 routines, and responds with `101 Switching Protocols`.
-3. **Authentication**: Client sends `LOGIN` or `REGISTER` command. Server verifies against `accounts.txt` and replies with status, current score, and rank. Registration validates the username (`[A-Za-z0-9_.-]{1,31}`) and rejects any password containing whitespace, so the whitespace-separated `accounts.txt` format can never be corrupted.
-4. **Lobby & Idle Discovery**: Server pushes a personalized list of online players with status `IDLE` to each idle client, excluding the client themselves. For each candidate, the server pre-evaluates challenge eligibility ($|Rank_A - Rank_B| \le 10$) in C and attaches `can_challenge` (1 or 0) along with an explanatory `status_text`.
-5. **Challenge Validation & State Machine**: When Player A challenges Player B, server verifies Player B is still idle and enforces the $\le 10$ rank difference limit. If valid, **both** players move to the `USER_STATE_CHALLENGING` state and the challenge is forwarded; the challenger receives a `CHALLENGE_SENT` acknowledgement. While in that state a player cannot send a second challenge, and a `CHALLENGE_REPLY` is only accepted if it names the exact pending challenger. A challenge that is never answered expires after `CHALLENGE_TIMEOUT` (30 s) and both players are released back to `USER_STATE_IDLE`; the same release happens when either player logs out or disconnects.
-6. **In-Game Move Exchange**: Each move click is sent to server as `MOVE_REQ`. The C chess engine validates the move against all chess rules (geometry, path blockage, check, pins). If valid, move is applied and broadcast via `MOVE_BROADCAST`.
-7. **Game Termination & Log File Transfer**: When game ends (Checkmate, Resignation, Stalemate, Insufficient material, Draw), server updates player scores (+3 win, 0 draw, -3 loss), updates `accounts.txt` **atomically** (write to `accounts.txt.tmp`, then `rename()` — a crash mid-write can no longer wipe the whole account database), writes a complete match log to `logs/match_<id>.log`, and streams the log text to both players. The `GAME_OVER` frame carries the authoritative `new_score` / `new_rank` so the clients update their profile bar right away. Both players return to `IDLE` state.
+## 3. Phân chia Module Server
+- **`main.c`**: Khởi tạo Winsock/POSIX, nạp `accounts.txt`, tạo socket lắng nghe qua `net_create_server()`, in IP LAN và khởi chạy `net_run_loop()`.
+- **`network.c`**: Vòng lặp `select()` đơn luồng phục vụ nhiều client đồng thời, xử lý non-blocking I/O (`send_all`), gom dòng theo ký tự `\n` trong `rx_buf` và chuyển sang `handler_process_line()`.
+- **`handler.c`**: Máy trạng thái (FSM) và xử lý nghiệp vụ: `REGISTER`, `LOGIN`, `LOGOUT`, `LIST`, `CHALLENGE`, `ACCEPT`/`DECLINE`, `MOVE`, `RESIGN`, và hàm dùng chung `finish_game()`.
+- **`account.c`**: Quản lý danh sách tài khoản, kiểm tra hợp lệ tên/mật khẩu, ghi `accounts.txt` an toàn (atomic write qua file `.tmp`), tính lại thứ hạng sau mỗi trận và kiểm tra `|rankA - rankB| <= 10`.
+- **`game_room.c`**: Quản lý các phòng đấu (`GameRoom`), lưu IP 2 đối thủ, thời gian bắt đầu/kết thúc và lịch sử nước đi.
+- **`chess_engine.c`**: Kiểm tra luật cờ vua (đi quân, cản đường, nhập thành, bắt tốt qua đường, phong cấp, chiếu, chiếu bí, hòa cờ).
+- **`file_transfer.c`**: Tạo báo cáo trận đấu (`logs/match_<id>.log`) và lưu xuống đĩa.

@@ -6,7 +6,7 @@ ifeq ($(OS),Windows_NT)
     LIBS = -lws2_32
     TARGET_BIN = $(TARGET).exe
 else
-    LIBS =
+    LIBS = -lpthread
     TARGET_BIN = $(TARGET)
 endif
 

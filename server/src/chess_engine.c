@@ -282,7 +282,7 @@ static void apply_move_internal(ChessBoard *board, Move m) {
 
 bool chess_validate_and_apply(ChessBoard *board, Move m, char *err_msg, size_t err_size) {
     if (!chess_is_move_pseudo_legal(board, m)) {
-        snprintf(err_msg, err_size, "Illegal move geometry");
+        snprintf(err_msg, err_size, "Nước đi không hợp lệ");
         return false;
     }
 
@@ -297,7 +297,7 @@ bool chess_validate_and_apply(ChessBoard *board, Move m, char *err_msg, size_t e
         if (temp.squares[i] == k_target) { k_sq = i; break; }
     }
     if (k_sq != -1 && chess_is_square_attacked(&temp, k_sq, temp.turn)) {
-        snprintf(err_msg, err_size, "Illegal move: King in check");
+        snprintf(err_msg, err_size, "Nước đi không hợp lệ: Vua bị chiếu");
         return false;
     }
 
@@ -371,14 +371,14 @@ GameResult chess_evaluate_status(const ChessBoard *board, bool *is_check, char *
     if (!has_moves) {
         if (in_check) {
             if (board->turn == COLOR_WHITE) {
-                snprintf(reason, reason_size, "Checkmate: Black wins");
+                snprintf(reason, reason_size, "Chiếu bí: Đen thắng");
                 return GAME_RESULT_BLACK_WIN;
             } else {
-                snprintf(reason, reason_size, "Checkmate: White wins");
+                snprintf(reason, reason_size, "Chiếu bí: Trắng thắng");
                 return GAME_RESULT_WHITE_WIN;
             }
         } else {
-            snprintf(reason, reason_size, "Stalemate: Draw");
+            snprintf(reason, reason_size, "Hết nước đi: Hòa");
             return GAME_RESULT_DRAW;
         }
     }
@@ -449,7 +449,7 @@ GameResult chess_evaluate_status(const ChessBoard *board, bool *is_check, char *
     }
 
     if (dead) {
-        snprintf(reason, reason_size, "Insufficient material: Draw");
+        snprintf(reason, reason_size, "Không đủ quân chiếu bí: Hòa");
         return GAME_RESULT_DRAW;
     }
 

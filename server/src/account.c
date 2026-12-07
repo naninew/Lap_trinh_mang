@@ -171,27 +171,27 @@ static bool is_valid_password(const char *password) {
 
 bool account_register(const char *username, const char *password, char *err_msg, size_t err_size) {
     if (!username || strlen(username) == 0 || !password || strlen(password) == 0) {
-        if (err_msg) snprintf(err_msg, err_size, "Username and password cannot be empty");
+        if (err_msg) snprintf(err_msg, err_size, "Tên đăng nhập và mật khẩu không được để trống");
         return false;
     }
     if (!is_valid_username(username)) {
         if (err_msg) snprintf(err_msg, err_size,
-            "Invalid username: use only letters, digits, '_', '-' or '.' (max %d chars)",
+            "Tên đăng nhập không hợp lệ: chỉ dùng chữ, số, '_', '-' hoặc '.' (tối đa %d ký tự)",
             MAX_USERNAME_LEN - 1);
         return false;
     }
     if (!is_valid_password(password)) {
         if (err_msg) snprintf(err_msg, err_size,
-            "Invalid password: whitespace is not allowed (max %d chars)",
+            "Mật khẩu không hợp lệ: không được chứa khoảng trắng (tối đa %d ký tự)",
             MAX_PASSWORD_LEN - 1);
         return false;
     }
     if (account_find(username) != NULL) {
-        if (err_msg) snprintf(err_msg, err_size, "Username already exists");
+        if (err_msg) snprintf(err_msg, err_size, "Tên đăng nhập đã tồn tại");
         return false;
     }
     if (g_account_count >= MAX_ACCOUNTS) {
-        if (err_msg) snprintf(err_msg, err_size, "Account database full");
+        if (err_msg) snprintf(err_msg, err_size, "Danh sách tài khoản đã đầy");
         return false;
     }
 
@@ -213,11 +213,11 @@ bool account_register(const char *username, const char *password, char *err_msg,
 bool account_login(const char *username, const char *password, Account **out_account, char *err_msg, size_t err_size) {
     Account *acc = account_find(username);
     if (!acc) {
-        if (err_msg) snprintf(err_msg, err_size, "Account does not exist");
+        if (err_msg) snprintf(err_msg, err_size, "Tài khoản không tồn tại");
         return false;
     }
     if (strcmp(acc->password, password) != 0) {
-        if (err_msg) snprintf(err_msg, err_size, "Incorrect password");
+        if (err_msg) snprintf(err_msg, err_size, "Sai mật khẩu");
         return false;
     }
     if (out_account) *out_account = acc;

@@ -1,30 +1,49 @@
-# NetChess - Online Chess Platform in C
+# NetChess - Cờ Vua Trực Tuyến (IT4062 HUST)
 
-Online multiplayer chess system implemented for **IT4062 - Network Programming (HUST)**.
-Features 100% pure C networking and game logic, coupled with a zero-dependency Lichess-inspired light wooden UI.
+Chương trình chơi cờ vua trực tuyến theo mô hình **Client-Server** viết hoàn toàn bằng **ngôn ngữ C** (TCP Socket, `select()` I/O multiplexing, đa luồng nhận bất đồng bộ và giao thức ứng dụng thuần văn bản).
 
-## Features
-- **User Authentication**: Register & login with persistent storage in `accounts.txt`.
-- **Dynamic Leaderboard & Scoring**: Win = +3, Draw = 0, Loss = -3.
-- **Matchmaking with Rank Constraint**: Players can only challenge opponents within $\pm 10$ ranks ($|Rank_A - Rank_B| \le 10$).
-- **Pure C Chess Engine**: Full rule enforcement, check/checkmate/stalemate detection.
-- **Resignation & Rematch**: Players can resign/forfeit (-3 pts) and immediately return to the idle pool.
-- **Match Log File Transfer**: Server streams complete match reports over TCP to both clients.
-- **Zero-Dependency UI**: Vanilla HTML/CSS/JS, runs instantly without npm or Node.js.
+## Chức năng chính
+- **Đăng ký & Đăng nhập**: Lưu trữ bền vững trong `server/accounts.txt` và xếp hạng theo điểm số.
+- **Tính điểm & Phân hạng**: Thắng `+3`, Hòa `0`, Thua `-3`.
+- **Danh sách người chơi rỗi**: Server gửi danh sách các tài khoản đang online ở trạng thái rỗi (`IDLE`) khi người chơi đăng nhập hoặc bấm Làm mới (`LIST`).
+- **Thách đấu giới hạn ±10 bậc**: Chỉ cho phép thách đấu người chơi có chênh lệch thứ hạng `|Rank_A - Rank_B| <= 10`.
+- **Chuyển nước cờ & Kiểm tra luật**: Kiểm tra hợp lệ, nhập thành, bắt tốt qua đường, phong cấp, chiếu, chiếu bí, hòa cờ ngay trên C Server.
+- **Truyền file log trận đấu**: Khi kết thúc ván, Server lưu `logs/match_<id>.log` (thời gian bắt đầu/kết thúc, IP hai đối thủ, danh sách nước đi) và truyền toàn bộ file log qua TCP về cho cả hai Client (`logs/match_<id>.log`).
+- **Xin thua giữa ván**: Xử thua `-3` điểm cho người xin ngừng, `+3` cho đối thủ, và đưa cả hai về trạng thái rỗi để đấu ván mới.
 
-## Directory Structure
-```
+## Cấu trúc thư mục
+```text
 Lap_trinh_mang/
-├── Documentation/        # Detailed technical specifications and guides
-├── server/               # C Server source, headers, Makefile, and accounts.txt
+├── Documentation/          # Tài liệu kiến trúc, giao thức, kỹ thuật mạng & luật cờ
+├── server/
+│   ├── include/            # Header (.h) của các module server
+│   ├── src/                # Mã nguồn C server
+│   ├── accounts.txt        # Dữ liệu tài khoản & điểm xếp hạng
+│   └── Makefile
 ├── client/
-│   ├── client_cli/       # Pure C CLI socket client
-│   └── ui/               # Minimalist zero-dependency Lichess-style UI
-├── test/                 # Automated C engine unit tests and protocol tests
-├── build.bat             # One-click Windows build script
-├── run_server.bat        # One-click Windows server runner
-├── run_client.bat        # One-click Windows client runner
-└── Makefile              # Standard academic Makefile for Linux/WSL
+│   ├── client_gui/         # Client giao diện đồ họa C + GTK3 (bấm chuột)
+│   └── client_cli/         # Client giao diện dòng lệnh (bàn cờ ASCII)
+├── slide/                  # Tài liệu bài giảng IT4062
+└── Makefile
 ```
 
-See [DeployGuide.md](file:///d:/HUST_Study/2026.1/TH_lap_trinh_mang/Project_nhom/Lap_trinh_mang/Documentation/DeployGuide.md) for detailed deployment instructions.
+## Biên dịch & Chạy (WSL / Ubuntu)
+
+1. **Cài GTK3 (chỉ cần chạy 1 lần để dùng giao diện đồ họa `client_gui`)**:
+   ```bash
+   sudo apt update && sudo apt install -y libgtk-3-dev
+   ```
+2. **Biên dịch toàn bộ (`server`, `client_gui`, `client_cli`)**:
+   ```bash
+   make all
+   ```
+3. **Terminal 1 — Chạy Server**:
+   ```bash
+   cd server && ./server 8888
+   ```
+4. **Terminal 2 & 3 — Mở 2 cửa sổ Client GUI**:
+   ```bash
+   cd client/client_gui && ./client_gui 127.0.0.1 8888
+   ```
+   *(Hoặc chạy bản dòng lệnh: `cd client/client_cli && ./client_cli 127.0.0.1 8888`).*
+   > Chơi qua mạng LAN/Wi-Fi: nhập `<IP_Server>:8888` ở màn hình đăng nhập.
